@@ -208,7 +208,7 @@ export function SubmitEvidencePage() {
                 Max 10 MB per file · Images over 1 MB are compressed automatically
               </p>
             </div>
-            <input type="file" multiple onChange={handleFilePick} className="hidden" />
+            <input type="file" multiple onChange={handleFilePick} className="sr-only" />
           </label>
 
           {files.length > 0 && (

@@ -375,7 +375,7 @@ export function DocumentsPage() {
                 multiple
                 disabled={uploadingFile}
                 onChange={handleFileUpload}
-                className="hidden"
+                className="sr-only"
               />
             </label>
           </div>
