@@ -9,6 +9,7 @@ import {
 } from 'react';
 import { useAuth } from './AuthContext';
 import { supabase } from '../lib/supabase';
+import { triggerPushNotification } from '../lib/pushClient';
 import { generateInviteCode } from '../lib/workspaceHelpers';
 import type { Profile, Workspace, WorkspaceRole } from '../types/database';
 
@@ -49,7 +50,7 @@ function getStorageKey(userId: string) {
 }
 
 export function WorkspaceProvider({ children }: { children: ReactNode }) {
-  const { user, inviteNotice } = useAuth();
+  const { user, profile, inviteNotice } = useAuth();
   const [workspaces, setWorkspaces] = useState<WorkspaceWithRole[]>([]);
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(null);
   const [members, setMembers] = useState<WorkspaceMemberWithProfile[]>([]);
@@ -346,29 +347,41 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         throw new Error('You must be signed in.');
       }
 
-      const { data: wsMembers, error: checkError } = await supabase
-        .from('workspace_members')
-        .select('user_id, role')
-        .eq('workspace_id', workspaceId);
+      // Collect workspace name & owner IDs before deleting membership (while RLS still permits reading)
+      const [{ data: wsMembers, error: checkError }, { data: wsRow }] = await Promise.all([
+        supabase
+          .from('workspace_members')
+          .select('user_id, role')
+          .eq('workspace_id', workspaceId),
+        supabase
+          .from('workspaces')
+          .select('name')
+          .eq('id', workspaceId)
+          .maybeSingle(),
+      ]);
 
       if (checkError) {
         throw new Error(checkError.message);
       }
 
-      const myMembership = (wsMembers ?? []).find((m) => m.user_id === user.id);
-      const ownerCount = (wsMembers ?? []).filter((m) => m.role === 'owner').length;
+      const ownerIds = (wsMembers ?? [])
+        .filter((m) => m.role === 'owner' && m.user_id !== user.id)
+        .map((m) => m.user_id as string);
 
-      if (myMembership?.role === 'owner' && ownerCount <= 1) {
-        throw new Error(
-          'You are the sole owner of this workspace. Only members or co-owners can leave.'
-        );
-      }
+      const workspaceName =
+        (wsRow?.name as string | undefined) ||
+        workspaces.find((w) => w.id === workspaceId)?.name ||
+        'the workspace';
 
-      const { error } = await supabase
-        .from('workspace_members')
-        .delete()
-        .eq('workspace_id', workspaceId)
-        .eq('user_id', user.id);
+      const leavingName =
+        profile?.full_name ||
+        (user.user_metadata?.full_name as string | undefined) ||
+        user.email?.split('@')[0] ||
+        'A member';
+
+      const { error } = await supabase.rpc('leave_workspace_cleanly', {
+        p_workspace_id: workspaceId,
+      });
 
       if (error) {
         throw new Error(error.message);
@@ -380,8 +393,18 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       }
 
       await refreshWorkspaces();
+
+      if (ownerIds.length > 0) {
+        triggerPushNotification({
+          recipientUserIds: ownerIds,
+          title: 'Member Left Workspace',
+          body: `${leavingName} left "${workspaceName}".`,
+          url: '/members',
+          tag: `member-left-${workspaceId}`,
+        });
+      }
     },
-    [user?.id, activeWorkspaceId, refreshWorkspaces]
+    [user, profile?.full_name, workspaces, activeWorkspaceId, refreshWorkspaces]
   );
 
   return (
