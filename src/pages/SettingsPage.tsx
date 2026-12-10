@@ -10,6 +10,7 @@ import {
   Monitor,
   Moon,
   Sun,
+  Trash2,
   User,
   X,
 } from 'lucide-react';
@@ -55,12 +56,27 @@ export function SettingsPage() {
   const navigate = useNavigate();
   const { theme, resolvedTheme, setTheme } = useTheme();
   const { user, profile, refreshProfile, signOut } = useAuth();
-  const { activeWorkspace, activeRole, members, refreshMembers, leaveWorkspace } = useWorkspace();
+  const {
+    activeWorkspace,
+    activeRole,
+    members,
+    refreshMembers,
+    renameWorkspace,
+    deleteWorkspace,
+    leaveWorkspace,
+  } = useWorkspace();
 
   const [editingName, setEditingName] = useState(false);
   const [nameInput, setNameInput] = useState('');
   const [savingName, setSavingName] = useState(false);
   const [nameError, setNameError] = useState<string | null>(null);
+
+  const [editingWsName, setEditingWsName] = useState(false);
+  const [wsNameInput, setWsNameInput] = useState('');
+  const [savingWsName, setSavingWsName] = useState(false);
+  const [wsActionError, setWsActionError] = useState<string | null>(null);
+  const [confirmDeleteWs, setConfirmDeleteWs] = useState(false);
+  const [deletingWs, setDeletingWs] = useState(false);
 
   const [confirmLeave, setConfirmLeave] = useState(false);
   const [leaving, setLeaving] = useState(false);
@@ -299,49 +315,168 @@ export function SettingsPage() {
         </div>
       </section>
 
-      {/* Active Workspace & Leave Workspace */}
+      {/* Active Workspace: Edit / Delete (Owner) or Leave (Member) */}
       {activeWorkspace && (
         <section className="rounded-xl border border-border-subtle bg-bg-surface p-5 space-y-3">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div className="flex items-start gap-3">
+            <div className="flex items-start gap-3 min-w-0">
               <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-bg-subtle text-text-secondary">
                 <Building2 className="h-4 w-4" />
               </div>
-              <div>
+              <div className="min-w-0">
                 <h2 className="text-sm font-semibold text-text-primary">
-                  Workspace Membership
+                  Workspace Management
                 </h2>
-                <p className="mt-0.5 text-xs text-text-muted">
-                  Currently in <strong className="text-text-primary">{activeWorkspace.name}</strong>{' '}
-                  as <span className="capitalize">{activeRole}</span>.
-                </p>
+                <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-text-muted">
+                  <span>Currently in</span>
+                  <strong className="text-text-primary">{activeWorkspace.name}</strong>
+                  {activeRole === 'owner' && !editingWsName && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setWsNameInput(activeWorkspace.name);
+                        setWsActionError(null);
+                        setEditingWsName(true);
+                      }}
+                      aria-label="Edit workspace name"
+                      className="rounded p-1 text-text-muted hover:bg-bg-subtle hover:text-text-primary cursor-pointer"
+                    >
+                      <Edit3 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                  <span>
+                    as <span className="capitalize">{activeRole}</span>.
+                  </span>
+                </div>
               </div>
             </div>
 
-            {!isSoleOwner && !confirmLeave && (
-              <button
-                type="button"
-                onClick={() => setConfirmLeave(true)}
-                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-border-subtle bg-bg-canvas px-3.5 py-2 text-xs font-medium text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40 transition-colors cursor-pointer"
-              >
-                <LogOut className="h-3.5 w-3.5" />
-                Leave Workspace
-              </button>
-            )}
+            <div className="flex flex-wrap items-center gap-2">
+              {activeRole === 'owner' && !confirmDeleteWs && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWsActionError(null);
+                    setConfirmDeleteWs(true);
+                  }}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-border-subtle bg-bg-canvas px-3.5 py-2 text-xs font-medium text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40 transition-colors cursor-pointer"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Delete Workspace
+                </button>
+              )}
+
+              {!isSoleOwner && !confirmLeave && (
+                <button
+                  type="button"
+                  onClick={() => setConfirmLeave(true)}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-border-subtle bg-bg-canvas px-3.5 py-2 text-xs font-medium text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40 transition-colors cursor-pointer"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  Leave Workspace
+                </button>
+              )}
+            </div>
           </div>
 
-          {isSoleOwner && (
-            <p className="rounded-lg bg-bg-canvas px-3.5 py-2.5 text-xs text-text-muted">
-              You are the sole owner of this workspace, so you cannot leave it directly.
-            </p>
+          {editingWsName && activeRole === 'owner' && (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setWsActionError(null);
+                setSavingWsName(true);
+                try {
+                  await renameWorkspace(activeWorkspace.id, wsNameInput);
+                  setEditingWsName(false);
+                } catch (err) {
+                  setWsActionError(
+                    err instanceof Error ? err.message : 'Could not rename workspace.'
+                  );
+                } finally {
+                  setSavingWsName(false);
+                }
+              }}
+              className="flex flex-wrap items-center gap-2 border-t border-border-subtle pt-3"
+            >
+              <input
+                type="text"
+                required
+                maxLength={60}
+                value={wsNameInput}
+                onChange={(e) => setWsNameInput(e.target.value)}
+                placeholder="Workspace name"
+                className="flex-1 min-w-44 rounded-lg border border-border-subtle bg-bg-canvas px-3 py-1.5 text-sm text-text-primary focus:border-accent-primary focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={savingWsName}
+                className="inline-flex items-center gap-1 rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-medium text-white hover:bg-accent-primary-hover disabled:opacity-60 cursor-pointer"
+              >
+                {savingWsName ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Check className="h-3.5 w-3.5" />
+                )}
+                Save
+              </button>
+              <button
+                type="button"
+                onClick={() => setEditingWsName(false)}
+                className="rounded-lg p-1.5 text-text-muted hover:bg-bg-subtle cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </form>
           )}
 
-          {leaveError && (
+          {(wsActionError || leaveError) && (
             <div
               role="alert"
               className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700 dark:border-red-500/30 dark:bg-red-950/40 dark:text-red-300"
             >
-              {leaveError}
+              {wsActionError || leaveError}
+            </div>
+          )}
+
+          {confirmDeleteWs && activeRole === 'owner' && (
+            <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-red-300/60 bg-red-50 p-3 text-xs text-red-800 dark:border-red-500/30 dark:bg-red-950/40 dark:text-red-200">
+              <span>
+                Permanently delete <strong>{activeWorkspace.name}</strong>? All tasks, files, and
+                every member will be removed.
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteWs(false)}
+                  disabled={deletingWs}
+                  className="rounded-lg px-2.5 py-1.5 font-medium hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setWsActionError(null);
+                    setDeletingWs(true);
+                    try {
+                      await deleteWorkspace(activeWorkspace.id);
+                      setConfirmDeleteWs(false);
+                      navigate('/workspaces', { replace: true });
+                    } catch (err) {
+                      setWsActionError(
+                        err instanceof Error ? err.message : 'Could not delete workspace.'
+                      );
+                    } finally {
+                      setDeletingWs(false);
+                    }
+                  }}
+                  disabled={deletingWs}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3 py-1.5 font-medium text-white hover:bg-red-700 disabled:opacity-60 cursor-pointer"
+                >
+                  {deletingWs && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  Confirm Delete
+                </button>
+              </div>
             </div>
           )}
 

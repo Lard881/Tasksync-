@@ -40,6 +40,8 @@ interface WorkspaceContextValue {
   createWorkspace: (name: string) => Promise<WorkspaceWithRole>;
   joinWorkspaceByCode: (code: string) => Promise<{ id: string; name: string }>;
   regenerateInviteCode: (workspaceId: string) => Promise<string>;
+  renameWorkspace: (workspaceId: string, name: string) => Promise<void>;
+  deleteWorkspace: (workspaceId: string) => Promise<void>;
   removeMember: (memberId: string) => Promise<void>;
   leaveWorkspace: (workspaceId: string) => Promise<void>;
 }
@@ -187,6 +189,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     tables: ['workspace_members'],
     onSync: () => {
       void refreshMembers(true);
+      void refreshWorkspaces();
     },
   });
 
@@ -334,6 +337,69 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     [refreshWorkspaces]
   );
 
+  const renameWorkspace = useCallback(
+    async (workspaceId: string, name: string): Promise<void> => {
+      const trimmed = name.trim();
+      if (!trimmed) {
+        throw new Error('Workspace name cannot be empty.');
+      }
+
+      const { error } = await supabase
+        .from('workspaces')
+        .update({ name: trimmed })
+        .eq('id', workspaceId);
+
+      if (error) {
+        throw new Error(error.message);
+      }
+
+      await refreshWorkspaces();
+    },
+    [refreshWorkspaces]
+  );
+
+  const deleteWorkspace = useCallback(
+    async (workspaceId: string): Promise<void> => {
+      if (!user?.id) {
+        throw new Error('You must be signed in.');
+      }
+
+      // 1. Remove uploaded files from Supabase Storage before cascading DB delete
+      const { data: fileDocs } = await supabase
+        .from('documents')
+        .select('file_url')
+        .eq('workspace_id', workspaceId)
+        .eq('item_type', 'file');
+
+      const storagePaths = (fileDocs ?? [])
+        .map((row) => row.file_url as string)
+        .filter(Boolean);
+
+      for (let i = 0; i < storagePaths.length; i += 100) {
+        const chunk = storagePaths.slice(i, i + 100);
+        await supabase.storage.from('workspace-files').remove(chunk);
+      }
+
+      // 2. Delete workspace (cascades to workspace_members, tasks, task_assignees, folders, documents)
+      const { error } = await supabase
+        .from('workspaces')
+        .delete()
+        .eq('id', workspaceId);
+
+      if (error) {
+        throw new Error(error.message);
+      }
+
+      if (activeWorkspaceId === workspaceId) {
+        window.localStorage.removeItem(getStorageKey(user.id));
+        setActiveWorkspaceId(null);
+      }
+
+      await refreshWorkspaces();
+    },
+    [user?.id, activeWorkspaceId, refreshWorkspaces]
+  );
+
   const removeMember = useCallback(
     async (memberId: string): Promise<void> => {
       const { error } = await supabase
@@ -431,6 +497,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         createWorkspace,
         joinWorkspaceByCode,
         regenerateInviteCode,
+        renameWorkspace,
+        deleteWorkspace,
         removeMember,
         leaveWorkspace,
       }}
