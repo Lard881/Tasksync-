@@ -19,10 +19,13 @@ interface WrappedThreadKeyPayload {
   wrappedKey: string;
 }
 
+export type AttachmentCategory = 'image' | 'document' | 'file';
+
 export interface EncryptedAttachmentMeta {
   name: string;
   mimeType: string;
   size: number;
+  category?: AttachmentCategory;
 }
 
 // ----------------------------------------------------------------------------
@@ -276,7 +279,8 @@ export async function decryptText(
 
 export async function encryptFileBlob(
   aesKey: CryptoKey,
-  file: File
+  file: File,
+  category?: AttachmentCategory
 ): Promise<{
   encryptedBlob: Blob;
   iv: string;
@@ -302,10 +306,12 @@ export async function encryptFileBlob(
     plainBuffer
   );
 
+  const isImage = (preparedFile.type || '').startsWith('image/');
   const meta: EncryptedAttachmentMeta = {
     name: preparedFile.name,
     mimeType: preparedFile.type || 'application/octet-stream',
     size: preparedFile.size,
+    category: category ?? (isImage ? 'image' : 'file'),
   };
   const encryptedMeta = await encryptText(aesKey, JSON.stringify(meta));
 
@@ -313,7 +319,7 @@ export async function encryptFileBlob(
     encryptedBlob: new Blob([encryptedBuffer], { type: 'application/octet-stream' }),
     iv: bytesToBase64(iv),
     attachmentMetaEncrypted: JSON.stringify(encryptedMeta),
-    isImage: meta.mimeType.startsWith('image/'),
+    isImage: category === 'image' || isImage,
   };
 }
 

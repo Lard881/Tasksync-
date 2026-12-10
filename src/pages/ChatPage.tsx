@@ -12,7 +12,10 @@ import {
   ArrowLeft,
   Building2,
   Check,
+  File as FileIcon,
+  FileText,
   Hash,
+  Image as ImageIcon,
   KeyRound,
   Loader2,
   Lock,
@@ -24,6 +27,7 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { useWorkspace } from '../context/WorkspaceContext';
 import { useWorkspaceLiveSync } from '../hooks/useWorkspaceLiveSync';
+import { supabase } from '../lib/supabase';
 import {
   approveGroupChatMember,
   createOrResetDmThreadKeys,
@@ -39,7 +43,11 @@ import {
   type ChatThreadWithKeys,
   type DecryptedChatMessage,
 } from '../lib/chatApi';
-import { ensurePublishedChatIdentity, type DeviceKeyRecord } from '../lib/chatCrypto';
+import {
+  ensurePublishedChatIdentity,
+  type AttachmentCategory,
+  type DeviceKeyRecord,
+} from '../lib/chatCrypto';
 import { validateFileSize } from '../lib/documentsApi';
 import { getInitials } from '../components/tasks/TaskBadges';
 import { EncryptedAttachment } from '../components/chat/EncryptedAttachment';
@@ -70,12 +78,17 @@ export function ChatPage() {
   const [draftText, setDraftText] = useState('');
   const [sending, setSending] = useState(false);
   const [uploadingAttachment, setUploadingAttachment] = useState(false);
+  const [attachMenuOpen, setAttachMenuOpen] = useState(false);
   const [approvingUserId, setApprovingUserId] = useState<string | null>(null);
   const [approvingAll, setApprovingAll] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const resolvingRef = useRef(false);
+  const activePeerIdsInThreadRef = useRef<Set<string>>(new Set());
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const documentInputRef = useRef<HTMLInputElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const myDisplayName =
     profile?.full_name ||
@@ -371,6 +384,50 @@ export function ChatPage() {
     debounceMs: 200,
   });
 
+  // Track which teammates currently have this exact chat thread open & visible
+  useEffect(() => {
+    activePeerIdsInThreadRef.current = new Set();
+    if (!activeThreadId || !activeAesKey || !user?.id) return;
+
+    const channel = supabase.channel(`chat-presence-${activeThreadId}`, {
+      config: { presence: { key: user.id } },
+    });
+
+    channel.on('presence', { event: 'sync' }, () => {
+      const state = channel.presenceState<{ user_id?: string }>();
+      const activeSet = new Set<string>();
+      for (const [presenceKey, entries] of Object.entries(state)) {
+        if (presenceKey) activeSet.add(presenceKey);
+        for (const entry of entries) {
+          if (entry.user_id) activeSet.add(entry.user_id);
+        }
+      }
+      activePeerIdsInThreadRef.current = activeSet;
+    });
+
+    channel.subscribe((status) => {
+      if (status === 'SUBSCRIBED' && document.visibilityState === 'visible') {
+        void channel.track({ user_id: user.id });
+      }
+    });
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void channel.track({ user_id: user.id });
+      } else {
+        void channel.untrack();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      activePeerIdsInThreadRef.current = new Set();
+      void supabase.removeChannel(channel);
+    };
+  }, [activeThreadId, activeAesKey, user?.id]);
+
   // Compute members awaiting Group Chat key approval (visible to Workspace Owner)
   const pendingGroupApprovals = useMemo(() => {
     if (target.kind !== 'group' || activeRole !== 'owner' || !activeAesKey) return [];
@@ -448,6 +505,11 @@ export function ChatPage() {
     return otherMembers.map((m) => m.user_id);
   }, [target, otherMembers]);
 
+  const getOfflineRecipientIds = useCallback(() => {
+    const activeInChat = activePeerIdsInThreadRef.current;
+    return recipientUserIds.filter((id) => !activeInChat.has(id));
+  }, [recipientUserIds]);
+
   const handleSendText = async (e: FormEvent) => {
     e.preventDefault();
     if (!draftText.trim() || !activeWorkspace || !activeThreadId || !activeAesKey || !user?.id) {
@@ -466,7 +528,7 @@ export function ChatPage() {
         threadType: target.kind,
         senderId: user.id,
         senderName: myDisplayName,
-        recipientUserIds,
+        recipientUserIds: getOfflineRecipientIds(),
         aesKey: activeAesKey,
         text: textToSend,
       });
@@ -479,9 +541,13 @@ export function ChatPage() {
     }
   };
 
-  const handlePickAttachment = async (e: ChangeEvent<HTMLInputElement>) => {
+  const handlePickAttachment = async (
+    e: ChangeEvent<HTMLInputElement>,
+    category: AttachmentCategory
+  ) => {
     const file = e.target.files?.[0];
     e.target.value = '';
+    setAttachMenuOpen(false);
     if (!file || !activeWorkspace || !activeThreadId || !activeAesKey || !user?.id) return;
 
     const sizeError = validateFileSize(file);
@@ -500,9 +566,10 @@ export function ChatPage() {
         threadType: target.kind,
         senderId: user.id,
         senderName: myDisplayName,
-        recipientUserIds,
+        recipientUserIds: getOfflineRecipientIds(),
         aesKey: activeAesKey,
         file,
+        category,
       });
       await loadMessages(true);
     } catch (err) {
@@ -809,28 +876,85 @@ export function ChatPage() {
         {/* Message Composer */}
         <form
           onSubmit={handleSendText}
-          className="flex items-center gap-2 border-t border-border-subtle bg-bg-canvas px-3 py-2.5"
+          className="relative flex items-center gap-2 border-t border-border-subtle bg-bg-canvas px-3 py-2.5"
         >
-          <label
-            className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-border-subtle bg-bg-surface text-text-secondary transition-colors ${
-              !activeAesKey || uploadingAttachment
-                ? 'cursor-not-allowed opacity-50'
-                : 'hover:bg-bg-subtle hover:text-text-primary cursor-pointer'
-            }`}
-            title="Attach encrypted image or file (max 10 MB)"
-          >
-            {uploadingAttachment ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : (
-              <Paperclip className="h-4 w-4" />
-            )}
-            <input
-              type="file"
+          <div className="relative">
+            <button
+              type="button"
               disabled={!activeAesKey || uploadingAttachment}
-              onChange={handlePickAttachment}
+              onClick={() => setAttachMenuOpen((prev) => !prev)}
+              aria-label="Attach encrypted image, document, or file"
+              title="Attach encrypted image, document, or file (max 10 MB)"
+              className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-border-subtle bg-bg-surface text-text-secondary transition-colors ${
+                !activeAesKey || uploadingAttachment
+                  ? 'cursor-not-allowed opacity-50'
+                  : 'hover:bg-bg-subtle hover:text-text-primary cursor-pointer'
+              }`}
+            >
+              {uploadingAttachment ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Paperclip className="h-4 w-4" />
+              )}
+            </button>
+
+            {attachMenuOpen && (
+              <div className="absolute bottom-full left-0 z-30 mb-2 w-48 rounded-xl border border-border-subtle bg-bg-surface p-1.5 shadow-lg space-y-0.5">
+                <p className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-text-muted">
+                  Send Encrypted
+                </p>
+                <button
+                  type="button"
+                  onClick={() => imageInputRef.current?.click()}
+                  className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-text-primary hover:bg-bg-subtle cursor-pointer"
+                >
+                  <ImageIcon className="h-4 w-4 text-accent-primary" />
+                  <span>Image</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => documentInputRef.current?.click()}
+                  className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-text-primary hover:bg-bg-subtle cursor-pointer"
+                >
+                  <FileText className="h-4 w-4 text-emerald-500" />
+                  <span>Document</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-text-primary hover:bg-bg-subtle cursor-pointer"
+                >
+                  <FileIcon className="h-4 w-4 text-text-secondary" />
+                  <span>File</span>
+                </button>
+              </div>
+            )}
+
+            <input
+              ref={imageInputRef}
+              type="file"
+              accept="image/*"
+              disabled={!activeAesKey || uploadingAttachment}
+              onChange={(e) => handlePickAttachment(e, 'image')}
               className="hidden"
             />
-          </label>
+            <input
+              ref={documentInputRef}
+              type="file"
+              accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv"
+              disabled={!activeAesKey || uploadingAttachment}
+              onChange={(e) => handlePickAttachment(e, 'document')}
+              className="hidden"
+            />
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="*/*"
+              disabled={!activeAesKey || uploadingAttachment}
+              onChange={(e) => handlePickAttachment(e, 'file')}
+              className="hidden"
+            />
+          </div>
 
           <input
             type="text"

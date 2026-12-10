@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Download, FileText, Loader2 } from 'lucide-react';
+import { Download, File as FileIcon, FileText, Loader2 } from 'lucide-react';
 import { decryptFileBlob, type EncryptedAttachmentMeta } from '../../lib/chatCrypto';
 import { formatFileSize } from '../../lib/documentsApi';
 import { supabase } from '../../lib/supabase';
@@ -153,6 +153,8 @@ export function EncryptedAttachment({
     );
   }
 
+  const isDocument = meta?.category === 'document';
+
   return (
     <div className="space-y-1.5">
       <div
@@ -160,12 +162,17 @@ export function EncryptedAttachment({
           isOwnMessage ? 'bg-white/15' : 'bg-bg-surface border border-border-subtle'
         }`}
       >
-        <FileText className="h-5 w-5 shrink-0" />
+        {isDocument ? (
+          <FileText className="h-5 w-5 shrink-0" />
+        ) : (
+          <FileIcon className="h-5 w-5 shrink-0" />
+        )}
         <div className="min-w-0 flex-1">
           <p className="truncate text-xs font-medium">{meta?.name || 'Encrypted file'}</p>
-          {meta?.size ? (
-            <p className="text-[10px] opacity-75">{formatFileSize(meta.size)}</p>
-          ) : null}
+          <p className="text-[10px] opacity-75">
+            {isDocument ? 'Document' : 'File'}
+            {meta?.size ? ` · ${formatFileSize(meta.size)}` : ''}
+          </p>
         </div>
         <button
           type="button"

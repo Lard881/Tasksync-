@@ -5,6 +5,7 @@ import {
   generateThreadAesKey,
   unwrapThreadKey,
   wrapThreadKeyForPeer,
+  type AttachmentCategory,
   type DeviceKeyRecord,
   type EncryptedAttachmentMeta,
 } from './chatCrypto';
@@ -417,9 +418,10 @@ export async function sendEncryptedAttachmentMessage(params: {
   recipientUserIds: string[];
   aesKey: CryptoKey;
   file: File;
+  category?: AttachmentCategory;
   caption?: string;
 }): Promise<void> {
-  const encrypted = await encryptFileBlob(params.aesKey, params.file);
+  const encrypted = await encryptFileBlob(params.aesKey, params.file, params.category);
   const storagePath = `${params.workspaceId}/chat/${params.threadId}/${window.crypto.randomUUID()}.enc`;
 
   const { error: uploadError } = await supabase.storage
