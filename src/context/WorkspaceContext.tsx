@@ -1,0 +1,417 @@
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from 'react';
+import { useAuth } from './AuthContext';
+import { supabase } from '../lib/supabase';
+import { generateInviteCode } from '../lib/workspaceHelpers';
+import type { Profile, Workspace, WorkspaceRole } from '../types/database';
+
+export interface WorkspaceWithRole extends Workspace {
+  role: WorkspaceRole;
+}
+
+export interface WorkspaceMemberWithProfile {
+  id: string;
+  workspace_id: string;
+  user_id: string;
+  role: WorkspaceRole;
+  joined_at: string;
+  profile: Pick<Profile, 'id' | 'full_name' | 'avatar_url'> | null;
+}
+
+interface WorkspaceContextValue {
+  workspaces: WorkspaceWithRole[];
+  activeWorkspace: WorkspaceWithRole | null;
+  activeRole: WorkspaceRole | null;
+  members: WorkspaceMemberWithProfile[];
+  loadingWorkspaces: boolean;
+  loadingMembers: boolean;
+  selectWorkspace: (workspaceId: string) => void;
+  refreshWorkspaces: () => Promise<void>;
+  refreshMembers: () => Promise<void>;
+  createWorkspace: (name: string) => Promise<WorkspaceWithRole>;
+  joinWorkspaceByCode: (code: string) => Promise<{ id: string; name: string }>;
+  regenerateInviteCode: (workspaceId: string) => Promise<string>;
+  removeMember: (memberId: string) => Promise<void>;
+  leaveWorkspace: (workspaceId: string) => Promise<void>;
+}
+
+const WorkspaceContext = createContext<WorkspaceContextValue | undefined>(undefined);
+
+function getStorageKey(userId: string) {
+  return `tasksync_active_workspace_${userId}`;
+}
+
+export function WorkspaceProvider({ children }: { children: ReactNode }) {
+  const { user, inviteNotice } = useAuth();
+  const [workspaces, setWorkspaces] = useState<WorkspaceWithRole[]>([]);
+  const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(null);
+  const [members, setMembers] = useState<WorkspaceMemberWithProfile[]>([]);
+  const [loadingWorkspaces, setLoadingWorkspaces] = useState(false);
+  const [loadingMembers, setLoadingMembers] = useState(false);
+
+  const selectWorkspace = useCallback(
+    (workspaceId: string) => {
+      setActiveWorkspaceId(workspaceId);
+      if (user?.id) {
+        window.localStorage.setItem(getStorageKey(user.id), workspaceId);
+      }
+    },
+    [user?.id]
+  );
+
+  const refreshWorkspaces = useCallback(async () => {
+    if (!user?.id) {
+      setWorkspaces([]);
+      setActiveWorkspaceId(null);
+      setMembers([]);
+      return;
+    }
+
+    setLoadingWorkspaces(true);
+    const { data, error } = await supabase
+      .from('workspace_members')
+      .select('role, workspaces ( id, name, invite_code, created_by, created_at )')
+      .eq('user_id', user.id)
+      .order('joined_at', { ascending: true });
+
+    setLoadingWorkspaces(false);
+
+    if (error || !data) {
+      return;
+    }
+
+    const mapped: WorkspaceWithRole[] = [];
+    for (const row of data as unknown as Array<{
+      role: WorkspaceRole;
+      workspaces: Workspace | Workspace[] | null;
+    }>) {
+      const ws = Array.isArray(row.workspaces) ? row.workspaces[0] : row.workspaces;
+      if (ws) {
+        mapped.push({
+          ...ws,
+          role: row.role,
+        });
+      }
+    }
+
+    setWorkspaces(mapped);
+
+    setActiveWorkspaceId((prev) => {
+      const saved = window.localStorage.getItem(getStorageKey(user.id));
+      const candidate = prev || saved;
+      if (candidate && mapped.some((w) => w.id === candidate)) {
+        return candidate;
+      }
+      const fallback = mapped[0]?.id ?? null;
+      if (fallback) {
+        window.localStorage.setItem(getStorageKey(user.id), fallback);
+      }
+      return fallback;
+    });
+  }, [user?.id]);
+
+  useEffect(() => {
+    refreshWorkspaces();
+  }, [refreshWorkspaces]);
+
+  // Refresh workspaces when an invite-link auto-join finishes
+  useEffect(() => {
+    if (inviteNotice?.type === 'success') {
+      refreshWorkspaces();
+    }
+  }, [inviteNotice, refreshWorkspaces]);
+
+  const activeWorkspace = useMemo(
+    () => workspaces.find((w) => w.id === activeWorkspaceId) ?? null,
+    [workspaces, activeWorkspaceId]
+  );
+
+  const refreshMembers = useCallback(async () => {
+    if (!activeWorkspace?.id) {
+      setMembers([]);
+      return;
+    }
+
+    setLoadingMembers(true);
+    const { data, error } = await supabase
+      .from('workspace_members')
+      .select('id, workspace_id, user_id, role, joined_at, profiles ( id, full_name, avatar_url )')
+      .eq('workspace_id', activeWorkspace.id)
+      .order('joined_at', { ascending: true });
+
+    setLoadingMembers(false);
+
+    if (error || !data) {
+      return;
+    }
+
+    const mapped: WorkspaceMemberWithProfile[] = (
+      data as unknown as Array<{
+        id: string;
+        workspace_id: string;
+        user_id: string;
+        role: WorkspaceRole;
+        joined_at: string;
+        profiles:
+          | Pick<Profile, 'id' | 'full_name' | 'avatar_url'>
+          | Array<Pick<Profile, 'id' | 'full_name' | 'avatar_url'>>
+          | null;
+      }>
+    ).map((row) => ({
+      id: row.id,
+      workspace_id: row.workspace_id,
+      user_id: row.user_id,
+      role: row.role,
+      joined_at: row.joined_at,
+      profile: Array.isArray(row.profiles) ? row.profiles[0] ?? null : row.profiles,
+    }));
+
+    setMembers(mapped);
+  }, [activeWorkspace?.id]);
+
+  useEffect(() => {
+    refreshMembers();
+  }, [refreshMembers]);
+
+  const createWorkspace = useCallback(
+    async (name: string): Promise<WorkspaceWithRole> => {
+      if (!user?.id) {
+        throw new Error('You must be signed in to create a workspace.');
+      }
+
+      const trimmedName = name.trim();
+      if (!trimmedName) {
+        throw new Error('Workspace name is required.');
+      }
+
+      // Ensure a profile row exists for this user (handles accounts created before SQL migration)
+      const fallbackName =
+        (user.user_metadata?.full_name as string | undefined) ||
+        user.email?.split('@')[0] ||
+        'TaskSync User';
+      await supabase.from('profiles').upsert(
+        { id: user.id, full_name: fallbackName },
+        { onConflict: 'id', ignoreDuplicates: true }
+      );
+
+      let createdWorkspace: Workspace | null = null;
+      let lastError: string | null = null;
+
+      // Retry up to 3 times in the rare event of a 6-char invite_code collision
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const inviteCode = generateInviteCode();
+        const { data, error } = await supabase
+          .from('workspaces')
+          .insert({
+            name: trimmedName,
+            invite_code: inviteCode,
+            created_by: user.id,
+          })
+          .select()
+          .single();
+
+        if (!error && data) {
+          createdWorkspace = data as Workspace;
+          break;
+        }
+        lastError = error?.message ?? 'Failed to create workspace.';
+        if (error?.code !== '23505') break;
+      }
+
+      if (!createdWorkspace) {
+        throw new Error(lastError || 'Failed to create workspace.');
+      }
+
+      // Add creator as 'owner'
+      const { error: memberError } = await supabase.from('workspace_members').insert({
+        workspace_id: createdWorkspace.id,
+        user_id: user.id,
+        role: 'owner',
+      });
+
+      if (memberError) {
+        throw new Error(memberError.message);
+      }
+
+      // Auto-create pinned root "Task Evidence" folder
+      const { error: folderError } = await supabase.from('folders').insert({
+        workspace_id: createdWorkspace.id,
+        parent_folder_id: null,
+        task_id: null,
+        name: 'Task Evidence',
+        is_system_evidence: true,
+        created_by: user.id,
+      });
+
+      if (folderError) {
+        throw new Error(folderError.message);
+      }
+
+      const newWorkspace: WorkspaceWithRole = {
+        ...createdWorkspace,
+        role: 'owner',
+      };
+
+      await refreshWorkspaces();
+      selectWorkspace(newWorkspace.id);
+      return newWorkspace;
+    },
+    [user?.id, refreshWorkspaces, selectWorkspace]
+  );
+
+  const joinWorkspaceByCode = useCallback(
+    async (code: string): Promise<{ id: string; name: string }> => {
+      const normalized = code.trim().toUpperCase();
+      if (normalized.length !== 6) {
+        throw new Error('Invite code must be exactly 6 characters.');
+      }
+
+      const { data, error } = await supabase.rpc('join_workspace_by_code', {
+        code: normalized,
+      });
+
+      if (error) {
+        throw new Error(error.message);
+      }
+
+      const joined = Array.isArray(data) ? data[0] : data;
+      if (!joined?.workspace_id) {
+        throw new Error('Could not join workspace.');
+      }
+
+      await refreshWorkspaces();
+      selectWorkspace(joined.workspace_id);
+      return { id: joined.workspace_id, name: joined.workspace_name };
+    },
+    [refreshWorkspaces, selectWorkspace]
+  );
+
+  const regenerateInviteCode = useCallback(
+    async (workspaceId: string): Promise<string> => {
+      let nextCode = '';
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const candidate = generateInviteCode();
+        const { data, error } = await supabase
+          .from('workspaces')
+          .update({ invite_code: candidate })
+          .eq('id', workspaceId)
+          .select('invite_code')
+          .single();
+
+        if (!error && data) {
+          nextCode = data.invite_code;
+          break;
+        }
+        if (error?.code !== '23505') {
+          throw new Error(error?.message ?? 'Could not regenerate invite code.');
+        }
+      }
+
+      if (!nextCode) {
+        throw new Error('Could not generate a unique invite code. Please try again.');
+      }
+
+      await refreshWorkspaces();
+      return nextCode;
+    },
+    [refreshWorkspaces]
+  );
+
+  const removeMember = useCallback(
+    async (memberId: string): Promise<void> => {
+      const { error } = await supabase
+        .from('workspace_members')
+        .delete()
+        .eq('id', memberId);
+
+      if (error) {
+        throw new Error(error.message);
+      }
+
+      await refreshMembers();
+    },
+    [refreshMembers]
+  );
+
+  const leaveWorkspace = useCallback(
+    async (workspaceId: string): Promise<void> => {
+      if (!user?.id) {
+        throw new Error('You must be signed in.');
+      }
+
+      const { data: wsMembers, error: checkError } = await supabase
+        .from('workspace_members')
+        .select('user_id, role')
+        .eq('workspace_id', workspaceId);
+
+      if (checkError) {
+        throw new Error(checkError.message);
+      }
+
+      const myMembership = (wsMembers ?? []).find((m) => m.user_id === user.id);
+      const ownerCount = (wsMembers ?? []).filter((m) => m.role === 'owner').length;
+
+      if (myMembership?.role === 'owner' && ownerCount <= 1) {
+        throw new Error(
+          'You are the sole owner of this workspace. Only members or co-owners can leave.'
+        );
+      }
+
+      const { error } = await supabase
+        .from('workspace_members')
+        .delete()
+        .eq('workspace_id', workspaceId)
+        .eq('user_id', user.id);
+
+      if (error) {
+        throw new Error(error.message);
+      }
+
+      if (activeWorkspaceId === workspaceId) {
+        window.localStorage.removeItem(getStorageKey(user.id));
+        setActiveWorkspaceId(null);
+      }
+
+      await refreshWorkspaces();
+    },
+    [user?.id, activeWorkspaceId, refreshWorkspaces]
+  );
+
+  return (
+    <WorkspaceContext.Provider
+      value={{
+        workspaces,
+        activeWorkspace,
+        activeRole: activeWorkspace?.role ?? null,
+        members,
+        loadingWorkspaces,
+        loadingMembers,
+        selectWorkspace,
+        refreshWorkspaces,
+        refreshMembers,
+        createWorkspace,
+        joinWorkspaceByCode,
+        regenerateInviteCode,
+        removeMember,
+        leaveWorkspace,
+      }}
+    >
+      {children}
+    </WorkspaceContext.Provider>
+  );
+}
+
+export function useWorkspace() {
+  const context = useContext(WorkspaceContext);
+  if (!context) {
+    throw new Error('useWorkspace must be used within a WorkspaceProvider');
+  }
+  return context;
+}
