@@ -63,6 +63,7 @@ import {
 import { validateFileSize } from '../lib/documentsApi';
 import { getInitials } from '../components/tasks/TaskBadges';
 import { EncryptedAttachment } from '../components/chat/EncryptedAttachment';
+import { AttachmentPreviewModal } from '../components/chat/AttachmentPreviewModal';
 import { DeleteMessageModal, type DeleteMode } from '../components/chat/DeleteMessageModal';
 import { ForwardMessageModal } from '../components/chat/ForwardMessageModal';
 import type { UserChatKey } from '../types/database';
@@ -93,6 +94,11 @@ export function ChatPage() {
   const [sending, setSending] = useState(false);
   const [uploadingAttachment, setUploadingAttachment] = useState(false);
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
+  const [pendingAttachment, setPendingAttachment] = useState<{
+    file: File;
+    category: AttachmentCategory;
+  } | null>(null);
+  const [attachmentError, setAttachmentError] = useState<string | null>(null);
   const [approvingUserId, setApprovingUserId] = useState<string | null>(null);
   const [approvingAll, setApprovingAll] = useState(false);
   const [replyingTo, setReplyingTo] = useState<ReplyToInfo | null>(null);
@@ -679,7 +685,7 @@ export function ChatPage() {
     }
   };
 
-  const handlePickAttachment = async (
+  const handlePickAttachment = (
     e: ChangeEvent<HTMLInputElement>,
     category: AttachmentCategory
   ) => {
@@ -694,8 +700,24 @@ export function ChatPage() {
       return;
     }
 
-    setUploadingAttachment(true);
     setError(null);
+    setAttachmentError(null);
+    setPendingAttachment({ file, category });
+  };
+
+  const handleSendPendingAttachment = async (caption: string) => {
+    if (
+      !pendingAttachment ||
+      !activeWorkspace ||
+      !activeThreadId ||
+      !activeAesKey ||
+      !user?.id
+    ) {
+      return;
+    }
+
+    setUploadingAttachment(true);
+    setAttachmentError(null);
     try {
       await sendEncryptedAttachmentMessage({
         workspaceId: activeWorkspace.id,
@@ -706,12 +728,16 @@ export function ChatPage() {
         senderName: myDisplayName,
         recipientUserIds: getOfflineRecipientIds(),
         aesKey: activeAesKey,
-        file,
-        category,
+        file: pendingAttachment.file,
+        category: pendingAttachment.category,
+        caption,
       });
+      setPendingAttachment(null);
       await loadMessages(true);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not send encrypted attachment.');
+      setAttachmentError(
+        err instanceof Error ? err.message : 'Could not send encrypted attachment.'
+      );
     } finally {
       setUploadingAttachment(false);
     }
@@ -1262,13 +1288,19 @@ export function ChatPage() {
             </button>
 
             {attachMenuOpen && (
-              <div className="absolute bottom-full left-0 z-30 mb-2 w-48 rounded-xl border border-border-subtle bg-bg-surface p-1.5 shadow-lg space-y-0.5">
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="absolute bottom-full left-0 z-30 mb-2 w-48 rounded-xl border border-border-subtle bg-bg-surface p-1.5 shadow-lg space-y-0.5"
+              >
                 <p className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-text-muted">
                   Send Encrypted
                 </p>
                 <button
                   type="button"
-                  onClick={() => imageInputRef.current?.click()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    imageInputRef.current?.click();
+                  }}
                   className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-text-primary hover:bg-bg-subtle cursor-pointer"
                 >
                   <ImageIcon className="h-4 w-4 text-accent-primary" />
@@ -1276,7 +1308,10 @@ export function ChatPage() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => documentInputRef.current?.click()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    documentInputRef.current?.click();
+                  }}
                   className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-text-primary hover:bg-bg-subtle cursor-pointer"
                 >
                   <FileText className="h-4 w-4 text-emerald-500" />
@@ -1284,7 +1319,10 @@ export function ChatPage() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => fileInputRef.current?.click()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    fileInputRef.current?.click();
+                  }}
                   className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-text-primary hover:bg-bg-subtle cursor-pointer"
                 >
                   <FileIcon className="h-4 w-4 text-text-secondary" />
@@ -1304,7 +1342,7 @@ export function ChatPage() {
             <input
               ref={documentInputRef}
               type="file"
-              accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv"
+              accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv,.rtf,.odt,.ods"
               disabled={!activeAesKey || uploadingAttachment}
               onChange={(e) => handlePickAttachment(e, 'document')}
               className="hidden"
@@ -1312,7 +1350,6 @@ export function ChatPage() {
             <input
               ref={fileInputRef}
               type="file"
-              accept="*/*"
               disabled={!activeAesKey || uploadingAttachment}
               onChange={(e) => handlePickAttachment(e, 'file')}
               className="hidden"
@@ -1340,6 +1377,22 @@ export function ChatPage() {
           </button>
         </form>
       </section>
+
+      {pendingAttachment && (
+        <AttachmentPreviewModal
+          file={pendingAttachment.file}
+          category={pendingAttachment.category}
+          sending={uploadingAttachment}
+          error={attachmentError}
+          onCancel={() => {
+            if (!uploadingAttachment) {
+              setPendingAttachment(null);
+              setAttachmentError(null);
+            }
+          }}
+          onSend={handleSendPendingAttachment}
+        />
+      )}
 
       {deleteTargets && (
         <DeleteMessageModal

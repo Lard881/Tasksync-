@@ -492,13 +492,15 @@ export async function sendEncryptedAttachmentMessage(params: {
   aesKey: CryptoKey;
   file: File;
   category?: AttachmentCategory;
+  caption?: string;
   forwarded?: boolean;
 }): Promise<void> {
   const encrypted = await encryptFileBlob(
     params.aesKey,
     params.file,
     params.category,
-    params.forwarded
+    params.forwarded,
+    params.caption
   );
   const storagePath =
     params.threadType === 'dm'
@@ -657,6 +659,7 @@ export async function forwardMessagesToThreads(params: {
           aesKey: target.aesKey,
           file,
           category: msg.attachment_meta?.category,
+          caption: msg.attachment_meta?.caption,
           forwarded: true,
         });
       }

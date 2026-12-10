@@ -149,6 +149,9 @@ export function EncryptedAttachment({
             Save
           </button>
         </div>
+        {meta?.caption && (
+          <p className="whitespace-pre-wrap break-words pt-0.5 text-sm">{meta.caption}</p>
+        )}
       </div>
     );
   }
@@ -193,6 +196,9 @@ export function EncryptedAttachment({
           Download
         </button>
       </div>
+      {meta?.caption && (
+        <p className="whitespace-pre-wrap break-words pt-0.5 text-sm">{meta.caption}</p>
+      )}
       {error && <p className="text-[11px] text-red-400">{error}</p>}
     </div>
   );
