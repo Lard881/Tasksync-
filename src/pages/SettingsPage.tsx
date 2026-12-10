@@ -1,11 +1,9 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
-  AlertCircle,
   Bell,
   Building2,
   Check,
-  CheckCircle2,
   Edit3,
   Loader2,
   LogOut,
@@ -18,7 +16,7 @@ import {
 import { useTheme, type ThemeMode } from '../context/ThemeContext';
 import { useAuth } from '../context/AuthContext';
 import { useWorkspace } from '../context/WorkspaceContext';
-import { isSupabaseConfigured, supabase } from '../lib/supabase';
+import { supabase } from '../lib/supabase';
 import {
   disableDevicePush,
   enableDevicePush,
@@ -417,10 +415,6 @@ export function SettingsPage() {
           </button>
         </div>
 
-        <p className="text-[11px] text-text-muted">
-          On iPhone/iPad, tap Share &rarr; Add to Home Screen first to enable device push alerts.
-        </p>
-
         {!pushSupported && (
           <p className="text-xs text-amber-600 dark:text-amber-400">
             Web Push is not supported in this browser.
@@ -442,27 +436,6 @@ export function SettingsPage() {
             {pushError}
           </div>
         )}
-      </section>
-
-      {/* Supabase Client Configuration Status */}
-      <section className="rounded-xl border border-border-subtle bg-bg-surface p-5">
-        <div className="flex items-start gap-3">
-          {isSupabaseConfigured ? (
-            <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-emerald-500" />
-          ) : (
-            <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-amber-500" />
-          )}
-          <div>
-            <h2 className="text-sm font-semibold text-text-primary">
-              Supabase Client Status
-            </h2>
-            <p className="mt-0.5 text-xs text-text-muted">
-              {isSupabaseConfigured
-                ? 'Supabase URL and anon key detected from environment variables.'
-                : 'Not configured yet. Copy .env.example to .env and add your free-tier Supabase URL and anon key.'}
-            </p>
-          </div>
-        </div>
       </section>
     </div>
   );
