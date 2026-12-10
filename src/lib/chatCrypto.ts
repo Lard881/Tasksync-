@@ -128,9 +128,10 @@ export async function ensurePublishedChatIdentity(userId: string): Promise<Devic
     .from('user_chat_keys')
     .select('device_key_id')
     .eq('user_id', userId)
+    .eq('device_key_id', localKey.deviceKeyId)
     .maybeSingle();
 
-  if (!remoteKey || remoteKey.device_key_id !== localKey.deviceKeyId) {
+  if (!remoteKey) {
     const { error } = await supabase.from('user_chat_keys').upsert(
       {
         user_id: userId,
@@ -138,7 +139,7 @@ export async function ensurePublishedChatIdentity(userId: string): Promise<Devic
         device_key_id: localKey.deviceKeyId,
         updated_at: new Date().toISOString(),
       },
-      { onConflict: 'user_id' }
+      { onConflict: 'user_id,device_key_id' }
     );
     if (error) {
       throw new Error(error.message);

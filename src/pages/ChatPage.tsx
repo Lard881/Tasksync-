@@ -40,19 +40,21 @@ import {
   createOrResetDmThreadKeys,
   deleteMessagesForEveryone,
   deleteMessagesForMe,
+  fetchAllTeammatesAcrossWorkspaces,
   fetchAndDecryptThreadMessages,
   fetchWorkspaceThreads,
   fetchWorkspaceUserChatKeys,
   forwardMessagesToThreads,
   initializeGroupThreadAsOwner,
   requestGroupChatApproval,
-  rewrapDmKeyForPeer,
   sendEncryptedAttachmentMessage,
   sendEncryptedTextMessage,
   unwrapMyThreadKey,
+  wrapThreadKeyForDevice,
   type ChatThreadWithKeys,
   type DecryptedChatMessage,
   type ForwardTargetThread,
+  type GlobalTeammate,
   type ReplyToInfo,
 } from '../lib/chatApi';
 import {
@@ -80,7 +82,8 @@ export function ChatPage() {
   const [mobileShowThread, setMobileShowThread] = useState(false);
 
   const [deviceKey, setDeviceKey] = useState<DeviceKeyRecord | null>(null);
-  const [userChatKeys, setUserChatKeys] = useState<Map<string, UserChatKey>>(new Map());
+  const [globalTeammates, setGlobalTeammates] = useState<GlobalTeammate[]>([]);
+  const [userChatKeys, setUserChatKeys] = useState<Map<string, UserChatKey[]>>(new Map());
   const [threads, setThreads] = useState<ChatThreadWithKeys[]>([]);
   const [loadingChatState, setLoadingChatState] = useState(true);
 
@@ -126,11 +129,14 @@ export function ChatPage() {
 
   const memberMap = useMemo(() => {
     const map = new Map<string, string>();
+    for (const tm of globalTeammates) {
+      map.set(tm.userId, tm.fullName);
+    }
     for (const m of members) {
       map.set(m.user_id, m.profile?.full_name || 'TaskSync Member');
     }
     return map;
-  }, [members]);
+  }, [members, globalTeammates]);
 
   const otherMembers = useMemo(
     () => members.filter((m) => m.user_id !== user?.id),
@@ -146,14 +152,23 @@ export function ChatPage() {
 
       if (!silent) setLoadingChatState(true);
       try {
-        const memberIds = members.map((m) => m.user_id);
-        const [localKey, peerKeys, wsThreads] = await Promise.all([
+        const [localKey, allTeammates, wsThreads] = await Promise.all([
           ensurePublishedChatIdentity(user.id),
-          fetchWorkspaceUserChatKeys(memberIds),
+          fetchAllTeammatesAcrossWorkspaces(user.id),
           fetchWorkspaceThreads(activeWorkspace.id),
         ]);
 
+        const allUserIds = [
+          ...new Set([
+            user.id,
+            ...members.map((m) => m.user_id),
+            ...allTeammates.map((t) => t.userId),
+          ]),
+        ];
+        const peerKeys = await fetchWorkspaceUserChatKeys(allUserIds);
+
         setDeviceKey(localKey);
+        setGlobalTeammates(allTeammates);
         setUserChatKeys(peerKeys);
         setThreads(wsThreads);
       } catch (err) {
@@ -211,12 +226,14 @@ export function ChatPage() {
             return;
           }
 
-          const myKeyRow = groupThread.keys.find((k) => k.user_id === user.id) ?? null;
+          const myKeyRow =
+            groupThread.keys.find(
+              (k) =>
+                k.user_id === user.id &&
+                k.wrapped_for_device_key_id === deviceKey.deviceKeyId
+            ) ?? null;
           const isMyKeyValid = Boolean(
-            myKeyRow &&
-              myKeyRow.status === 'active' &&
-              myKeyRow.encrypted_aes_key &&
-              myKeyRow.wrapped_for_device_key_id === deviceKey.deviceKeyId
+            myKeyRow && myKeyRow.status === 'active' && myKeyRow.encrypted_aes_key
           );
 
           if (isMyKeyValid && myKeyRow) {
@@ -225,6 +242,29 @@ export function ChatPage() {
             setActiveThreadId(groupThread.id);
             setActiveAesKey(unwrapped);
             setLockMessage(null);
+
+            // Multi-device self-sync: wrap Group key for any other device on my own account
+            const myDevices = userChatKeys.get(user.id) ?? [];
+            for (const dev of myDevices) {
+              if (dev.device_key_id === deviceKey.deviceKeyId) continue;
+              const existing = groupThread.keys.find(
+                (k) =>
+                  k.user_id === user.id &&
+                  k.wrapped_for_device_key_id === dev.device_key_id &&
+                  k.status === 'active' &&
+                  Boolean(k.encrypted_aes_key)
+              );
+              if (!existing) {
+                await wrapThreadKeyForDevice({
+                  threadId: groupThread.id,
+                  aesKey: unwrapped,
+                  senderDeviceKey: deviceKey,
+                  targetUserId: user.id,
+                  targetPublicKey: dev,
+                });
+                void loadIdentityAndThreads(true);
+              }
+            }
           } else {
             if (
               !myKeyRow ||
@@ -244,15 +284,15 @@ export function ChatPage() {
             setActiveAesKey(null);
             setMessages([]);
             setLockMessage(
-              'Waiting for Workspace Owner to grant group chat access on this device.'
+              'Waiting for Workspace Owner (or your other device) to grant group chat access on this device.'
             );
           }
           return;
         }
 
-        // 1-on-1 DM Thread Resolution (Peer Auto-Sync)
+        // 1-on-1 DM Thread Resolution (Unified Global + Multi-Device Auto-Sync)
         const peerId = target.peerUserId;
-        const peerPublicKey = userChatKeys.get(peerId) ?? null;
+        const peerPublicKeys = userChatKeys.get(peerId) ?? [];
         const dmThread =
           threads.find(
             (t) =>
@@ -261,7 +301,7 @@ export function ChatPage() {
               t.keys.some((k) => k.user_id === peerId)
           ) ?? null;
 
-        if (!peerPublicKey) {
+        if (peerPublicKeys.length === 0) {
           if (!active) return;
           setActiveThreadId(dmThread?.id ?? null);
           setActiveAesKey(null);
@@ -273,13 +313,15 @@ export function ChatPage() {
           return;
         }
 
+        const myDevices = userChatKeys.get(user.id) ?? [];
+
         if (!dmThread) {
           const created = await createOrResetDmThreadKeys({
-            workspaceId: activeWorkspace.id,
             myUserId: user.id,
             myDeviceKey: deviceKey,
+            myOtherDevices: myDevices,
             peerUserId: peerId,
-            peerPublicKey,
+            peerPublicKeys,
           });
           if (!active) return;
           setActiveThreadId(created.threadId);
@@ -289,59 +331,95 @@ export function ChatPage() {
           return;
         }
 
-        const myKeyRow = dmThread.keys.find((k) => k.user_id === user.id) ?? null;
-        const peerKeyRow = dmThread.keys.find((k) => k.user_id === peerId) ?? null;
+        const myKeyRow =
+          dmThread.keys.find(
+            (k) =>
+              k.user_id === user.id &&
+              k.wrapped_for_device_key_id === deviceKey.deviceKeyId &&
+              k.status === 'active' &&
+              Boolean(k.encrypted_aes_key)
+          ) ?? null;
 
-        const isMyKeyValid = Boolean(
-          myKeyRow &&
-            myKeyRow.status === 'active' &&
-            myKeyRow.encrypted_aes_key &&
-            myKeyRow.wrapped_for_device_key_id === deviceKey.deviceKeyId
-        );
-        const isPeerKeyValid = Boolean(
-          peerKeyRow &&
-            peerKeyRow.status === 'active' &&
-            peerKeyRow.encrypted_aes_key &&
-            peerKeyRow.wrapped_for_device_key_id === peerPublicKey.device_key_id
-        );
+        const hasAnyOtherActiveKey = dmThread.keys.some((k) => {
+          if (k.status !== 'active' || !k.encrypted_aes_key) return false;
+          if (k.user_id === user.id) {
+            return myDevices.some((d) => d.device_key_id === k.wrapped_for_device_key_id);
+          }
+          if (k.user_id === peerId) {
+            return peerPublicKeys.some((d) => d.device_key_id === k.wrapped_for_device_key_id);
+          }
+          return false;
+        });
 
-        if (isMyKeyValid && myKeyRow) {
+        if (myKeyRow) {
           const unwrapped = await unwrapMyThreadKey(myKeyRow, deviceKey);
           if (!active) return;
           setActiveThreadId(dmThread.id);
           setActiveAesKey(unwrapped);
           setLockMessage(null);
 
-          // Peer Auto-Sync: if teammate switched devices, re-wrap the DM key for them automatically
-          if (!isPeerKeyValid) {
-            await rewrapDmKeyForPeer({
-              threadId: dmThread.id,
-              dmAesKey: unwrapped,
-              myDeviceKey: deviceKey,
-              peerUserId: peerId,
-              peerPublicKey,
-            });
+          // Multi-device & peer auto-sync: wrap DM key for any missing device of self or peer
+          let syncedAny = false;
+          for (const selfDev of myDevices) {
+            if (selfDev.device_key_id === deviceKey.deviceKeyId) continue;
+            const hasKey = dmThread.keys.some(
+              (k) =>
+                k.user_id === user.id &&
+                k.wrapped_for_device_key_id === selfDev.device_key_id &&
+                k.status === 'active' &&
+                Boolean(k.encrypted_aes_key)
+            );
+            if (!hasKey) {
+              await wrapThreadKeyForDevice({
+                threadId: dmThread.id,
+                aesKey: unwrapped,
+                senderDeviceKey: deviceKey,
+                targetUserId: user.id,
+                targetPublicKey: selfDev,
+              });
+              syncedAny = true;
+            }
+          }
+          for (const peerDev of peerPublicKeys) {
+            const hasKey = dmThread.keys.some(
+              (k) =>
+                k.user_id === peerId &&
+                k.wrapped_for_device_key_id === peerDev.device_key_id &&
+                k.status === 'active' &&
+                Boolean(k.encrypted_aes_key)
+            );
+            if (!hasKey) {
+              await wrapThreadKeyForDevice({
+                threadId: dmThread.id,
+                aesKey: unwrapped,
+                senderDeviceKey: deviceKey,
+                targetUserId: peerId,
+                targetPublicKey: peerDev,
+              });
+              syncedAny = true;
+            }
+          }
+          if (syncedAny) {
             void loadIdentityAndThreads(true);
           }
-        } else if (isPeerKeyValid) {
-          // I switched devices while peer still has the old DM key
+        } else if (hasAnyOtherActiveKey) {
           if (!active) return;
           setActiveThreadId(dmThread.id);
           setActiveAesKey(null);
           setMessages([]);
           const peerName = memberMap.get(peerId) || 'your teammate';
           setLockMessage(
-            `Syncing encrypted DM key with ${peerName}. As soon as they open this chat, your new device will unlock automatically.`
+            `Syncing encrypted DM key with your other device or ${peerName}. As soon as one is open, this device will unlock automatically.`
           );
         } else {
-          // Both users wiped/switched devices before syncing: mint a fresh DM key seamlessly
+          // No active device holds the old DM key: mint a fresh DM key seamlessly
           const reset = await createOrResetDmThreadKeys({
-            workspaceId: activeWorkspace.id,
             existingThreadId: dmThread.id,
             myUserId: user.id,
             myDeviceKey: deviceKey,
+            myOtherDevices: myDevices,
             peerUserId: peerId,
-            peerPublicKey,
+            peerPublicKeys,
           });
           if (!active) return;
           setActiveThreadId(reset.threadId);
@@ -470,29 +548,36 @@ export function ChatPage() {
     );
     if (!groupThread) return [];
 
-    const pending: Array<{ userId: string; name: string; publicKey: UserChatKey }> = [];
+    const pending: Array<{ userId: string; name: string; publicKeys: UserChatKey[] }> = [];
     for (const member of otherMembers) {
-      const peerPub = userChatKeys.get(member.user_id);
-      if (!peerPub) continue;
+      const peerDevices = userChatKeys.get(member.user_id) ?? [];
+      if (peerDevices.length === 0) continue;
 
-      const keyRow = groupThread.keys.find((k) => k.user_id === member.user_id);
-      const needsApproval =
-        !keyRow ||
-        keyRow.status === 'pending_owner_approval' ||
-        keyRow.wrapped_for_device_key_id !== peerPub.device_key_id;
+      const missingDevices = peerDevices.filter((dev) => {
+        const keyRow = groupThread.keys.find(
+          (k) =>
+            k.user_id === member.user_id &&
+            k.wrapped_for_device_key_id === dev.device_key_id
+        );
+        return (
+          !keyRow ||
+          keyRow.status === 'pending_owner_approval' ||
+          !keyRow.encrypted_aes_key
+        );
+      });
 
-      if (needsApproval) {
+      if (missingDevices.length > 0) {
         pending.push({
           userId: member.user_id,
           name: member.profile?.full_name || 'Member',
-          publicKey: peerPub,
+          publicKeys: missingDevices,
         });
       }
     }
     return pending;
-  }, [target.kind, activeRole, activeAesKey, threads, otherMembers, userChatKeys]);
+  }, [target.kind, activeRole, activeAesKey, activeWorkspace?.id, threads, otherMembers, userChatKeys]);
 
-  const handleApproveMember = async (memberUserId: string, publicKey: UserChatKey) => {
+  const handleApproveMember = async (memberUserId: string, publicKeys: UserChatKey[]) => {
     if (!activeThreadId || !activeAesKey || !deviceKey) return;
     setApprovingUserId(memberUserId);
     setError(null);
@@ -502,7 +587,7 @@ export function ChatPage() {
         groupAesKey: activeAesKey,
         ownerDeviceKey: deviceKey,
         memberUserId,
-        memberPublicKey: publicKey,
+        memberPublicKeys: publicKeys,
       });
       await loadIdentityAndThreads(true);
     } catch (err) {
@@ -525,7 +610,7 @@ export function ChatPage() {
           groupAesKey: activeAesKey,
           ownerDeviceKey: deviceKey,
           memberUserId: item.userId,
-          memberPublicKey: item.publicKey,
+          memberPublicKeys: item.publicKeys,
         });
       }
       await loadIdentityAndThreads(true);
@@ -839,27 +924,26 @@ export function ChatPage() {
             </button>
           </div>
 
-          {/* Direct Messages */}
+          {/* Direct Messages (Unified & Deduplicated Across All Workspaces) */}
           <div className="space-y-1">
             <p className="px-2 text-[11px] font-semibold uppercase tracking-wider text-text-muted">
               Direct Messages
             </p>
-            {otherMembers.length === 0 ? (
+            {globalTeammates.length === 0 ? (
               <p className="px-2.5 py-2 text-xs text-text-muted">
                 Invite teammates to start 1-on-1 encrypted DMs.
               </p>
             ) : (
-              otherMembers.map((member) => {
-                const name = member.profile?.full_name || 'TaskSync Member';
+              globalTeammates.map((teammate) => {
                 const isSelected =
-                  target.kind === 'dm' && target.peerUserId === member.user_id;
+                  target.kind === 'dm' && target.peerUserId === teammate.userId;
 
                 return (
                   <button
-                    key={member.user_id}
+                    key={teammate.userId}
                     type="button"
                     onClick={() => {
-                      setTarget({ kind: 'dm', peerUserId: member.user_id });
+                      setTarget({ kind: 'dm', peerUserId: teammate.userId });
                       setMobileShowThread(true);
                     }}
                     className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left transition-colors cursor-pointer ${
@@ -869,11 +953,16 @@ export function ChatPage() {
                     }`}
                   >
                     <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-bg-surface border border-border-subtle text-xs font-semibold text-accent-primary">
-                      {getInitials(name)}
+                      {getInitials(teammate.fullName)}
                     </span>
                     <div className="min-w-0 flex-1">
-                      <p className="truncate text-sm font-medium">{name}</p>
-                      <p className="text-[11px] capitalize opacity-70">{member.role}</p>
+                      <p className="truncate text-sm font-medium">{teammate.fullName}</p>
+                      <p className="text-[11px] opacity-70">
+                        Direct Message
+                        {teammate.sharedWorkspacesCount > 1
+                          ? ` · ${teammate.sharedWorkspacesCount} workspaces`
+                          : ''}
+                      </p>
                     </div>
                   </button>
                 );
@@ -1008,7 +1097,7 @@ export function ChatPage() {
                   <span>{item.name}</span>
                   <button
                     type="button"
-                    onClick={() => handleApproveMember(item.userId, item.publicKey)}
+                    onClick={() => handleApproveMember(item.userId, item.publicKeys)}
                     disabled={approvingUserId === item.userId || approvingAll}
                     className="inline-flex items-center gap-1 rounded bg-accent-primary px-2 py-0.5 text-[11px] font-medium text-white hover:bg-accent-primary-hover disabled:opacity-60 cursor-pointer"
                   >
@@ -1412,7 +1501,8 @@ export function ChatPage() {
           workspaceId={activeWorkspace.id}
           workspaceName={activeWorkspace.name}
           threads={threads}
-          otherMembers={otherMembers}
+          otherWorkspaceMembers={otherMembers}
+          globalTeammates={globalTeammates}
           userChatKeys={userChatKeys}
           myUserId={user.id}
           myDeviceKey={deviceKey}

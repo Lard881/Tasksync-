@@ -89,23 +89,85 @@ function decodeTextPayload(raw: string): {
   return { text: raw };
 }
 
+export interface GlobalTeammate {
+  userId: string;
+  fullName: string;
+  sharedWorkspacesCount: number;
+}
+
+export async function fetchAllTeammatesAcrossWorkspaces(
+  currentUserId: string
+): Promise<GlobalTeammate[]> {
+  const { data: myMemberships, error: myErr } = await supabase
+    .from('workspace_members')
+    .select('workspace_id')
+    .eq('user_id', currentUserId);
+
+  if (myErr) {
+    throw new Error(myErr.message);
+  }
+
+  const wsIds = (myMemberships ?? []).map((m) => m.workspace_id as string);
+  if (wsIds.length === 0) return [];
+
+  const { data: allRows, error: allErr } = await supabase
+    .from('workspace_members')
+    .select('workspace_id, user_id, profiles ( id, full_name )')
+    .in('workspace_id', wsIds)
+    .neq('user_id', currentUserId);
+
+  if (allErr) {
+    throw new Error(allErr.message);
+  }
+
+  const byUser = new Map<string, { fullName: string; wsSet: Set<string> }>();
+  for (const row of (allRows ?? []) as unknown as Array<{
+    workspace_id: string;
+    user_id: string;
+    profiles: { id: string; full_name: string | null } | Array<{ id: string; full_name: string | null }> | null;
+  }>) {
+    const profile = Array.isArray(row.profiles) ? row.profiles[0] ?? null : row.profiles;
+    const name = profile?.full_name?.trim() || 'TaskSync Member';
+    const existing = byUser.get(row.user_id);
+    if (existing) {
+      existing.wsSet.add(row.workspace_id);
+    } else {
+      byUser.set(row.user_id, {
+        fullName: name,
+        wsSet: new Set([row.workspace_id]),
+      });
+    }
+  }
+
+  return [...byUser.entries()]
+    .map(([userId, info]) => ({
+      userId,
+      fullName: info.fullName,
+      sharedWorkspacesCount: info.wsSet.size,
+    }))
+    .sort((a, b) => a.fullName.localeCompare(b.fullName));
+}
+
 export async function fetchWorkspaceUserChatKeys(
   userIds: string[]
-): Promise<Map<string, UserChatKey>> {
-  const map = new Map<string, UserChatKey>();
+): Promise<Map<string, UserChatKey[]>> {
+  const map = new Map<string, UserChatKey[]>();
   if (userIds.length === 0) return map;
 
   const { data, error } = await supabase
     .from('user_chat_keys')
     .select('*')
-    .in('user_id', userIds);
+    .in('user_id', userIds)
+    .order('updated_at', { ascending: false });
 
   if (error) {
     throw new Error(error.message);
   }
 
   for (const row of (data ?? []) as UserChatKey[]) {
-    map.set(row.user_id, row);
+    const list = map.get(row.user_id) ?? [];
+    list.push(row);
+    map.set(row.user_id, list);
   }
   return map;
 }
@@ -142,7 +204,7 @@ export async function initializeGroupThreadAsOwner(params: {
   workspaceId: string;
   ownerId: string;
   ownerDeviceKey: DeviceKeyRecord;
-  memberKeys: Map<string, UserChatKey>;
+  memberKeys: Map<string, UserChatKey[]>;
 }): Promise<{ threadId: string; aesKey: CryptoKey }> {
   const { data: createdThread, error: threadError } = await supabase
     .from('chat_threads')
@@ -177,26 +239,33 @@ export async function initializeGroupThreadAsOwner(params: {
     status: 'active',
   });
 
-  for (const [memberUserId, peerKey] of params.memberKeys.entries()) {
-    if (memberUserId === params.ownerId) continue;
-    const wrapped = await wrapThreadKeyForPeer({
-      threadAesKey: aesKey,
-      senderPrivateKey: params.ownerDeviceKey.privateKey,
-      senderPublicKeyJwk: params.ownerDeviceKey.publicKeyJwk,
-      recipientPublicKeyJwk: peerKey.public_key_jwk,
-    });
-    keyRows.push({
-      thread_id: createdThread.id,
-      user_id: memberUserId,
-      encrypted_aes_key: wrapped,
-      wrapped_for_device_key_id: peerKey.device_key_id,
-      status: 'active',
-    });
+  for (const [memberUserId, deviceList] of params.memberKeys.entries()) {
+    for (const peerKey of deviceList) {
+      if (
+        memberUserId === params.ownerId &&
+        peerKey.device_key_id === params.ownerDeviceKey.deviceKeyId
+      ) {
+        continue;
+      }
+      const wrapped = await wrapThreadKeyForPeer({
+        threadAesKey: aesKey,
+        senderPrivateKey: params.ownerDeviceKey.privateKey,
+        senderPublicKeyJwk: params.ownerDeviceKey.publicKeyJwk,
+        recipientPublicKeyJwk: peerKey.public_key_jwk,
+      });
+      keyRows.push({
+        thread_id: createdThread.id,
+        user_id: memberUserId,
+        encrypted_aes_key: wrapped,
+        wrapped_for_device_key_id: peerKey.device_key_id,
+        status: 'active',
+      });
+    }
   }
 
   const { error: keysError } = await supabase
     .from('chat_thread_keys')
-    .upsert(keyRows, { onConflict: 'thread_id,user_id' });
+    .upsert(keyRows, { onConflict: 'thread_id,user_id,wrapped_for_device_key_id' });
 
   if (keysError) {
     throw new Error(keysError.message);
@@ -219,7 +288,38 @@ export async function requestGroupChatApproval(params: {
       status: 'pending_owner_approval',
       updated_at: new Date().toISOString(),
     },
-    { onConflict: 'thread_id,user_id' }
+    { onConflict: 'thread_id,user_id,wrapped_for_device_key_id' }
+  );
+
+  if (error) {
+    throw new Error(error.message);
+  }
+}
+
+export async function wrapThreadKeyForDevice(params: {
+  threadId: string;
+  aesKey: CryptoKey;
+  senderDeviceKey: DeviceKeyRecord;
+  targetUserId: string;
+  targetPublicKey: UserChatKey;
+}): Promise<void> {
+  const wrapped = await wrapThreadKeyForPeer({
+    threadAesKey: params.aesKey,
+    senderPrivateKey: params.senderDeviceKey.privateKey,
+    senderPublicKeyJwk: params.senderDeviceKey.publicKeyJwk,
+    recipientPublicKeyJwk: params.targetPublicKey.public_key_jwk,
+  });
+
+  const { error } = await supabase.from('chat_thread_keys').upsert(
+    {
+      thread_id: params.threadId,
+      user_id: params.targetUserId,
+      encrypted_aes_key: wrapped,
+      wrapped_for_device_key_id: params.targetPublicKey.device_key_id,
+      status: 'active',
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'thread_id,user_id,wrapped_for_device_key_id' }
   );
 
   if (error) {
@@ -232,40 +332,32 @@ export async function approveGroupChatMember(params: {
   groupAesKey: CryptoKey;
   ownerDeviceKey: DeviceKeyRecord;
   memberUserId: string;
-  memberPublicKey: UserChatKey;
+  memberPublicKeys: UserChatKey[];
 }): Promise<void> {
-  const wrapped = await wrapThreadKeyForPeer({
-    threadAesKey: params.groupAesKey,
-    senderPrivateKey: params.ownerDeviceKey.privateKey,
-    senderPublicKeyJwk: params.ownerDeviceKey.publicKeyJwk,
-    recipientPublicKeyJwk: params.memberPublicKey.public_key_jwk,
-  });
-
-  const { error } = await supabase.from('chat_thread_keys').upsert(
-    {
-      thread_id: params.threadId,
-      user_id: params.memberUserId,
-      encrypted_aes_key: wrapped,
-      wrapped_for_device_key_id: params.memberPublicKey.device_key_id,
-      status: 'active',
-      updated_at: new Date().toISOString(),
-    },
-    { onConflict: 'thread_id,user_id' }
-  );
-
-  if (error) {
-    throw new Error(error.message);
+  for (const device of params.memberPublicKeys) {
+    await wrapThreadKeyForDevice({
+      threadId: params.threadId,
+      aesKey: params.groupAesKey,
+      senderDeviceKey: params.ownerDeviceKey,
+      targetUserId: params.memberUserId,
+      targetPublicKey: device,
+    });
   }
 }
 
 export async function createOrResetDmThreadKeys(params: {
-  workspaceId: string;
   existingThreadId?: string;
   myUserId: string;
   myDeviceKey: DeviceKeyRecord;
+  myOtherDevices?: UserChatKey[];
   peerUserId: string;
-  peerPublicKey: UserChatKey;
+  peerPublicKeys: UserChatKey[];
 }): Promise<{ threadId: string; aesKey: CryptoKey }> {
+  const primaryPeerKey = params.peerPublicKeys[0];
+  if (!primaryPeerKey) {
+    throw new Error('Teammate has not initialized an encryption key yet.');
+  }
+
   const aesKey = await generateThreadAesKey();
 
   const [myWrapped, peerWrapped] = await Promise.all([
@@ -279,7 +371,7 @@ export async function createOrResetDmThreadKeys(params: {
       threadAesKey: aesKey,
       senderPrivateKey: params.myDeviceKey.privateKey,
       senderPublicKeyJwk: params.myDeviceKey.publicKeyJwk,
-      recipientPublicKeyJwk: params.peerPublicKey.public_key_jwk,
+      recipientPublicKeyJwk: primaryPeerKey.public_key_jwk,
     }),
   ]);
 
@@ -288,7 +380,7 @@ export async function createOrResetDmThreadKeys(params: {
     p_my_encrypted_key: myWrapped,
     p_my_device_key_id: params.myDeviceKey.deviceKeyId,
     p_peer_encrypted_key: peerWrapped,
-    p_peer_device_key_id: params.peerPublicKey.device_key_id,
+    p_peer_device_key_id: primaryPeerKey.device_key_id,
     p_existing_thread_id: params.existingThreadId ?? null,
   });
 
@@ -296,38 +388,30 @@ export async function createOrResetDmThreadKeys(params: {
     throw new Error(error?.message ?? 'Could not create DM thread.');
   }
 
-  return { threadId: threadId as string, aesKey };
-}
+  const resolvedThreadId = threadId as string;
 
-export async function rewrapDmKeyForPeer(params: {
-  threadId: string;
-  dmAesKey: CryptoKey;
-  myDeviceKey: DeviceKeyRecord;
-  peerUserId: string;
-  peerPublicKey: UserChatKey;
-}): Promise<void> {
-  const wrapped = await wrapThreadKeyForPeer({
-    threadAesKey: params.dmAesKey,
-    senderPrivateKey: params.myDeviceKey.privateKey,
-    senderPublicKeyJwk: params.myDeviceKey.publicKeyJwk,
-    recipientPublicKeyJwk: params.peerPublicKey.public_key_jwk,
-  });
-
-  const { error } = await supabase.from('chat_thread_keys').upsert(
-    {
-      thread_id: params.threadId,
-      user_id: params.peerUserId,
-      encrypted_aes_key: wrapped,
-      wrapped_for_device_key_id: params.peerPublicKey.device_key_id,
-      status: 'active',
-      updated_at: new Date().toISOString(),
-    },
-    { onConflict: 'thread_id,user_id' }
-  );
-
-  if (error) {
-    throw new Error(error.message);
+  // Wrap for any additional active devices of both participants
+  for (const extraPeer of params.peerPublicKeys.slice(1)) {
+    await wrapThreadKeyForDevice({
+      threadId: resolvedThreadId,
+      aesKey,
+      senderDeviceKey: params.myDeviceKey,
+      targetUserId: params.peerUserId,
+      targetPublicKey: extraPeer,
+    });
   }
+  for (const extraSelf of params.myOtherDevices ?? []) {
+    if (extraSelf.device_key_id === params.myDeviceKey.deviceKeyId) continue;
+    await wrapThreadKeyForDevice({
+      threadId: resolvedThreadId,
+      aesKey,
+      senderDeviceKey: params.myDeviceKey,
+      targetUserId: params.myUserId,
+      targetPublicKey: extraSelf,
+    });
+  }
+
+  return { threadId: resolvedThreadId, aesKey };
 }
 
 export async function unwrapMyThreadKey(

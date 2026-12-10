@@ -6,6 +6,7 @@ import {
   unwrapMyThreadKey,
   type ChatThreadWithKeys,
   type ForwardTargetThread,
+  type GlobalTeammate,
 } from '../../lib/chatApi';
 import type { DeviceKeyRecord } from '../../lib/chatCrypto';
 import type { UserChatKey } from '../../types/database';
@@ -15,8 +16,9 @@ interface ForwardMessageModalProps {
   workspaceId: string;
   workspaceName: string;
   threads: ChatThreadWithKeys[];
-  otherMembers: WorkspaceMemberWithProfile[];
-  userChatKeys: Map<string, UserChatKey>;
+  otherWorkspaceMembers: WorkspaceMemberWithProfile[];
+  globalTeammates: GlobalTeammate[];
+  userChatKeys: Map<string, UserChatKey[]>;
   myUserId: string;
   myDeviceKey: DeviceKeyRecord;
   selectedCount: number;
@@ -36,7 +38,8 @@ export function ForwardMessageModal({
   workspaceId,
   workspaceName,
   threads,
-  otherMembers,
+  otherWorkspaceMembers,
+  globalTeammates,
   userChatKeys,
   myUserId,
   myDeviceKey,
@@ -55,13 +58,14 @@ export function ForwardMessageModal({
 
   const isGroupUnlocked = useMemo(() => {
     if (!groupThread) return false;
-    const myKey = groupThread.keys.find((k) => k.user_id === myUserId);
-    return Boolean(
-      myKey &&
-        myKey.status === 'active' &&
-        myKey.encrypted_aes_key &&
-        myKey.wrapped_for_device_key_id === myDeviceKey.deviceKeyId
+    const myKey = groupThread.keys.find(
+      (k) =>
+        k.user_id === myUserId &&
+        k.wrapped_for_device_key_id === myDeviceKey.deviceKeyId &&
+        k.status === 'active' &&
+        Boolean(k.encrypted_aes_key)
     );
+    return Boolean(myKey);
   }, [groupThread, myUserId, myDeviceKey.deviceKeyId]);
 
   const options = useMemo<ForwardOption[]>(() => {
@@ -75,46 +79,54 @@ export function ForwardMessageModal({
       });
     }
 
-    for (const member of otherMembers) {
-      const peerKey = userChatKeys.get(member.user_id);
-      if (!peerKey) continue;
+    for (const teammate of globalTeammates) {
+      const peerKeys = userChatKeys.get(teammate.userId) ?? [];
+      if (peerKeys.length === 0) continue;
 
       const dmThread = threads.find(
         (t) =>
           t.type === 'dm' &&
           t.keys.some((k) => k.user_id === myUserId) &&
-          t.keys.some((k) => k.user_id === member.user_id)
+          t.keys.some((k) => k.user_id === teammate.userId)
       );
 
       if (dmThread) {
-        const myRow = dmThread.keys.find((k) => k.user_id === myUserId);
-        const peerRow = dmThread.keys.find((k) => k.user_id === member.user_id);
-        const myValid = Boolean(
-          myRow &&
-            myRow.status === 'active' &&
-            myRow.encrypted_aes_key &&
-            myRow.wrapped_for_device_key_id === myDeviceKey.deviceKeyId
+        const myRow = dmThread.keys.find(
+          (k) =>
+            k.user_id === myUserId &&
+            k.wrapped_for_device_key_id === myDeviceKey.deviceKeyId &&
+            k.status === 'active' &&
+            Boolean(k.encrypted_aes_key)
         );
-        const peerValid = Boolean(
-          peerRow &&
-            peerRow.status === 'active' &&
-            peerRow.encrypted_aes_key &&
-            peerRow.wrapped_for_device_key_id === peerKey.device_key_id
+        const peerHasValidKey = dmThread.keys.some(
+          (k) =>
+            k.user_id === teammate.userId &&
+            k.status === 'active' &&
+            Boolean(k.encrypted_aes_key) &&
+            peerKeys.some((pk) => pk.device_key_id === k.wrapped_for_device_key_id)
         );
-        if (!myValid && peerValid) continue;
+        if (!myRow && peerHasValidKey) continue;
       }
 
       list.push({
-        key: `dm-${member.user_id}`,
-        label: member.profile?.full_name || 'TaskSync Member',
+        key: `dm-${teammate.userId}`,
+        label: teammate.fullName,
         sublabel: 'Direct Message',
         kind: 'dm',
-        peerUserId: member.user_id,
+        peerUserId: teammate.userId,
       });
     }
 
     return list;
-  }, [isGroupUnlocked, workspaceName, otherMembers, userChatKeys, threads, myUserId, myDeviceKey.deviceKeyId]);
+  }, [
+    isGroupUnlocked,
+    workspaceName,
+    globalTeammates,
+    userChatKeys,
+    threads,
+    myUserId,
+    myDeviceKey.deviceKeyId,
+  ]);
 
   const toggleOption = (key: string) => {
     setSelectedKeys((prev) =>
@@ -135,18 +147,23 @@ export function ForwardMessageModal({
         if (!opt) continue;
 
         if (opt.kind === 'group' && groupThread) {
-          const myKeyRow = groupThread.keys.find((k) => k.user_id === myUserId);
+          const myKeyRow = groupThread.keys.find(
+            (k) =>
+              k.user_id === myUserId &&
+              k.wrapped_for_device_key_id === myDeviceKey.deviceKeyId &&
+              k.status === 'active'
+          );
           if (!myKeyRow) continue;
           const aesKey = await unwrapMyThreadKey(myKeyRow, myDeviceKey);
           resolvedTargets.push({
             threadId: groupThread.id,
             threadType: 'group',
             aesKey,
-            recipientUserIds: otherMembers.map((m) => m.user_id),
+            recipientUserIds: otherWorkspaceMembers.map((m) => m.user_id),
           });
         } else if (opt.kind === 'dm' && opt.peerUserId) {
-          const peerPub = userChatKeys.get(opt.peerUserId);
-          if (!peerPub) continue;
+          const peerPubs = userChatKeys.get(opt.peerUserId) ?? [];
+          if (peerPubs.length === 0) continue;
 
           const existingDm = threads.find(
             (t) =>
@@ -159,36 +176,36 @@ export function ForwardMessageModal({
           let aesKey: CryptoKey;
 
           if (existingDm) {
-            const myRow = existingDm.keys.find((k) => k.user_id === myUserId);
-            const myValid = Boolean(
-              myRow &&
-                myRow.status === 'active' &&
-                myRow.encrypted_aes_key &&
-                myRow.wrapped_for_device_key_id === myDeviceKey.deviceKeyId
+            const myRow = existingDm.keys.find(
+              (k) =>
+                k.user_id === myUserId &&
+                k.wrapped_for_device_key_id === myDeviceKey.deviceKeyId &&
+                k.status === 'active' &&
+                Boolean(k.encrypted_aes_key)
             );
 
-            if (myValid && myRow) {
+            if (myRow) {
               threadId = existingDm.id;
               aesKey = await unwrapMyThreadKey(myRow, myDeviceKey);
             } else {
               const reset = await createOrResetDmThreadKeys({
-                workspaceId,
                 existingThreadId: existingDm.id,
                 myUserId,
                 myDeviceKey,
+                myOtherDevices: userChatKeys.get(myUserId) ?? [],
                 peerUserId: opt.peerUserId,
-                peerPublicKey: peerPub,
+                peerPublicKeys: peerPubs,
               });
               threadId = reset.threadId;
               aesKey = reset.aesKey;
             }
           } else {
             const created = await createOrResetDmThreadKeys({
-              workspaceId,
               myUserId,
               myDeviceKey,
+              myOtherDevices: userChatKeys.get(myUserId) ?? [],
               peerUserId: opt.peerUserId,
-              peerPublicKey: peerPub,
+              peerPublicKeys: peerPubs,
             });
             threadId = created.threadId;
             aesKey = created.aesKey;
@@ -229,7 +246,7 @@ export function ForwardMessageModal({
             <h2 id="forward-msg-title" className="text-base font-semibold text-text-primary">
               Forward {selectedCount === 1 ? 'Message' : `${selectedCount} Messages`}
             </h2>
-            <p className="text-xs text-text-muted">Choose one or more chats in {workspaceName}</p>
+            <p className="text-xs text-text-muted">Choose one or more chats</p>
           </div>
           <button
             type="button"
