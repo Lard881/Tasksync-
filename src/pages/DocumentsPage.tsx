@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useWorkspace } from '../context/WorkspaceContext';
+import { useWorkspaceLiveSync } from '../hooks/useWorkspaceLiveSync';
 import {
   createCustomFolder,
   createLinkDocument,
@@ -60,32 +61,45 @@ export function DocumentsPage() {
   const [deletingFolderId, setDeletingFolderId] = useState<string | null>(null);
   const [deletingDocId, setDeletingDocId] = useState<string | null>(null);
 
-  const loadVault = useCallback(async () => {
-    if (!activeWorkspace?.id) {
-      setFolders([]);
-      setDocuments([]);
-      return;
-    }
+  const loadVault = useCallback(
+    async (silent = false) => {
+      if (!activeWorkspace?.id) {
+        setFolders([]);
+        setDocuments([]);
+        return;
+      }
 
-    setLoading(true);
-    setError(null);
-    try {
-      const [fetchedFolders, fetchedDocs] = await Promise.all([
-        fetchWorkspaceFolders(activeWorkspace.id),
-        fetchWorkspaceDocuments(activeWorkspace.id),
-      ]);
-      setFolders(fetchedFolders);
-      setDocuments(fetchedDocs);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not load documents vault.');
-    } finally {
-      setLoading(false);
-    }
-  }, [activeWorkspace?.id]);
+      if (!silent) setLoading(true);
+      if (!silent) setError(null);
+      try {
+        const [fetchedFolders, fetchedDocs] = await Promise.all([
+          fetchWorkspaceFolders(activeWorkspace.id),
+          fetchWorkspaceDocuments(activeWorkspace.id),
+        ]);
+        setFolders(fetchedFolders);
+        setDocuments(fetchedDocs);
+      } catch (err) {
+        if (!silent) {
+          setError(err instanceof Error ? err.message : 'Could not load documents vault.');
+        }
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [activeWorkspace?.id]
+  );
 
   useEffect(() => {
     loadVault();
   }, [loadVault]);
+
+  useWorkspaceLiveSync({
+    workspaceId: activeWorkspace?.id,
+    tables: ['folders', 'documents'],
+    onSync: () => {
+      void loadVault(true);
+    },
+  });
 
   const folderMap = useMemo(() => {
     const map = new Map<string, Folder>();

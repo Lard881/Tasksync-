@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { Crown, Loader2, LogOut, Trash2, User, UserPlus, Users } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
@@ -19,9 +19,16 @@ export function MembersPage() {
     activeRole,
     members,
     loadingMembers,
+    refreshMembers,
     removeMember,
     leaveWorkspace,
   } = useWorkspace();
+
+  useEffect(() => {
+    if (activeWorkspace?.id) {
+      void refreshMembers(true);
+    }
+  }, [activeWorkspace?.id, refreshMembers]);
 
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
   const [removingId, setRemovingId] = useState<string | null>(null);

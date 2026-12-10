@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { useWorkspace } from '../../context/WorkspaceContext';
+import { useWorkspaceLiveSync } from '../../hooks/useWorkspaceLiveSync';
 import {
   claimTask,
   deleteTask,
@@ -63,27 +64,40 @@ export function TaskDetailPage() {
   const [assignModalOpen, setAssignModalOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const loadTask = useCallback(async () => {
-    if (!taskId) return;
-    setLoading(true);
-    setError(null);
-    try {
-      const [taskData, docsData] = await Promise.all([
-        fetchTaskById(taskId),
-        fetchTaskDocuments(taskId),
-      ]);
-      setTask(taskData);
-      setEvidenceDocs(docsData);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not load task.');
-    } finally {
-      setLoading(false);
-    }
-  }, [taskId]);
+  const loadTask = useCallback(
+    async (silent = false) => {
+      if (!taskId) return;
+      if (!silent) setLoading(true);
+      if (!silent) setError(null);
+      try {
+        const [taskData, docsData] = await Promise.all([
+          fetchTaskById(taskId),
+          fetchTaskDocuments(taskId),
+        ]);
+        setTask(taskData);
+        setEvidenceDocs(docsData);
+      } catch (err) {
+        if (!silent) {
+          setError(err instanceof Error ? err.message : 'Could not load task.');
+        }
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [taskId]
+  );
 
   useEffect(() => {
     loadTask();
   }, [loadTask]);
+
+  useWorkspaceLiveSync({
+    workspaceId: task?.workspace_id,
+    tables: ['tasks', 'task_assignees', 'documents'],
+    onSync: () => {
+      void loadTask(true);
+    },
+  });
 
   const handleStatusChange = async (nextStatus: TaskStatus) => {
     if (!task || task.status === nextStatus) return;

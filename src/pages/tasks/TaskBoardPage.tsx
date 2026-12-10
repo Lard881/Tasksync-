@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { useWorkspace } from '../../context/WorkspaceContext';
+import { useWorkspaceLiveSync } from '../../hooks/useWorkspaceLiveSync';
 import {
   claimTask,
   fetchWorkspaceTasks,
@@ -52,27 +53,40 @@ export function TaskBoardPage({ activeFilter, onFilterChange }: TaskBoardPagePro
   const [dragOverColumn, setDragOverColumn] = useState<TaskStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const loadTasks = useCallback(async () => {
-    if (!activeWorkspace?.id) {
-      setTasks([]);
-      return;
-    }
+  const loadTasks = useCallback(
+    async (silent = false) => {
+      if (!activeWorkspace?.id) {
+        setTasks([]);
+        return;
+      }
 
-    setLoadingTasks(true);
-    setError(null);
-    try {
-      const data = await fetchWorkspaceTasks(activeWorkspace.id);
-      setTasks(data);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not load tasks.');
-    } finally {
-      setLoadingTasks(false);
-    }
-  }, [activeWorkspace?.id]);
+      if (!silent) setLoadingTasks(true);
+      setError(null);
+      try {
+        const data = await fetchWorkspaceTasks(activeWorkspace.id);
+        setTasks(data);
+      } catch (err) {
+        if (!silent) {
+          setError(err instanceof Error ? err.message : 'Could not load tasks.');
+        }
+      } finally {
+        if (!silent) setLoadingTasks(false);
+      }
+    },
+    [activeWorkspace?.id]
+  );
 
   useEffect(() => {
     loadTasks();
   }, [loadTasks]);
+
+  useWorkspaceLiveSync({
+    workspaceId: activeWorkspace?.id,
+    tables: ['tasks', 'task_assignees'],
+    onSync: () => {
+      void loadTasks(true);
+    },
+  });
 
   const filteredTasks = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();

@@ -11,6 +11,7 @@ import { useAuth } from './AuthContext';
 import { supabase } from '../lib/supabase';
 import { triggerPushNotification } from '../lib/pushClient';
 import { generateInviteCode } from '../lib/workspaceHelpers';
+import { useWorkspaceLiveSync } from '../hooks/useWorkspaceLiveSync';
 import type { Profile, Workspace, WorkspaceRole } from '../types/database';
 
 export interface WorkspaceWithRole extends Workspace {
@@ -35,7 +36,7 @@ interface WorkspaceContextValue {
   loadingMembers: boolean;
   selectWorkspace: (workspaceId: string) => void;
   refreshWorkspaces: () => Promise<void>;
-  refreshMembers: () => Promise<void>;
+  refreshMembers: (silent?: boolean) => Promise<void>;
   createWorkspace: (name: string) => Promise<WorkspaceWithRole>;
   joinWorkspaceByCode: (code: string) => Promise<{ id: string; name: string }>;
   regenerateInviteCode: (workspaceId: string) => Promise<string>;
@@ -134,20 +135,20 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     [workspaces, activeWorkspaceId]
   );
 
-  const refreshMembers = useCallback(async () => {
+  const refreshMembers = useCallback(async (silent = false) => {
     if (!activeWorkspace?.id) {
       setMembers([]);
       return;
     }
 
-    setLoadingMembers(true);
+    if (!silent) setLoadingMembers(true);
     const { data, error } = await supabase
       .from('workspace_members')
       .select('id, workspace_id, user_id, role, joined_at, profiles ( id, full_name, avatar_url )')
       .eq('workspace_id', activeWorkspace.id)
       .order('joined_at', { ascending: true });
 
-    setLoadingMembers(false);
+    if (!silent) setLoadingMembers(false);
 
     if (error || !data) {
       return;
@@ -180,6 +181,14 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     refreshMembers();
   }, [refreshMembers]);
+
+  useWorkspaceLiveSync({
+    workspaceId: activeWorkspace?.id,
+    tables: ['workspace_members'],
+    onSync: () => {
+      void refreshMembers(true);
+    },
+  });
 
   const createWorkspace = useCallback(
     async (name: string): Promise<WorkspaceWithRole> => {
