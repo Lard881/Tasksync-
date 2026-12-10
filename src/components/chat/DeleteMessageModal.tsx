@@ -1,9 +1,11 @@
 import { Loader2, Trash2 } from 'lucide-react';
 
+export type DeleteMode = 'me' | 'everyone' | null;
+
 interface DeleteMessageModalProps {
   count: number;
   canDeleteForEveryone: boolean;
-  deleting: boolean;
+  deletingMode: DeleteMode;
   onCancel: () => void;
   onDeleteForMe: () => void;
   onDeleteForEveryone: () => void;
@@ -12,11 +14,13 @@ interface DeleteMessageModalProps {
 export function DeleteMessageModal({
   count,
   canDeleteForEveryone,
-  deleting,
+  deletingMode,
   onCancel,
   onDeleteForMe,
   onDeleteForEveryone,
 }: DeleteMessageModalProps) {
+  const isBusy = deletingMode !== null;
+
   return (
     <div
       role="dialog"
@@ -45,30 +49,30 @@ export function DeleteMessageModal({
           {canDeleteForEveryone && (
             <button
               type="button"
-              disabled={deleting}
+              disabled={isBusy}
               onClick={onDeleteForEveryone}
               className="flex w-full items-center justify-center gap-2 rounded-lg bg-red-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-60 cursor-pointer"
             >
-              {deleting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              {deletingMode === 'everyone' && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
               Delete for everyone
             </button>
           )}
 
           <button
             type="button"
-            disabled={deleting}
+            disabled={isBusy}
             onClick={onDeleteForMe}
             className="flex w-full items-center justify-center gap-2 rounded-lg border border-border-subtle bg-bg-canvas px-4 py-2.5 text-xs font-semibold text-text-primary hover:bg-bg-subtle disabled:opacity-60 cursor-pointer"
           >
-            {deleting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+            {deletingMode === 'me' && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
             Delete for me
           </button>
 
           <button
             type="button"
-            disabled={deleting}
+            disabled={isBusy}
             onClick={onCancel}
-            className="w-full rounded-lg py-2 text-xs font-medium text-text-muted hover:bg-bg-subtle cursor-pointer"
+            className="w-full rounded-lg py-2 text-xs font-medium text-text-muted hover:bg-bg-subtle disabled:opacity-60 cursor-pointer"
           >
             Cancel
           </button>

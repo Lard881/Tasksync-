@@ -63,7 +63,7 @@ import {
 import { validateFileSize } from '../lib/documentsApi';
 import { getInitials } from '../components/tasks/TaskBadges';
 import { EncryptedAttachment } from '../components/chat/EncryptedAttachment';
-import { DeleteMessageModal } from '../components/chat/DeleteMessageModal';
+import { DeleteMessageModal, type DeleteMode } from '../components/chat/DeleteMessageModal';
 import { ForwardMessageModal } from '../components/chat/ForwardMessageModal';
 import type { UserChatKey } from '../types/database';
 
@@ -101,7 +101,7 @@ export function ChatPage() {
   const [openMenuMsgId, setOpenMenuMsgId] = useState<string | null>(null);
   const [copiedNotice, setCopiedNotice] = useState(false);
   const [deleteTargets, setDeleteTargets] = useState<DecryptedChatMessage[] | null>(null);
-  const [deletingMsgs, setDeletingMsgs] = useState(false);
+  const [deletingMode, setDeletingMode] = useState<DeleteMode>(null);
   const [forwardTargets, setForwardTargets] = useState<DecryptedChatMessage[] | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -590,7 +590,7 @@ export function ChatPage() {
 
   const handleConfirmDeleteForMe = async () => {
     if (!deleteTargets || !user?.id) return;
-    setDeletingMsgs(true);
+    setDeletingMode('me');
     setError(null);
     try {
       await deleteMessagesForMe(
@@ -603,13 +603,13 @@ export function ChatPage() {
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not delete messages.');
     } finally {
-      setDeletingMsgs(false);
+      setDeletingMode(null);
     }
   };
 
   const handleConfirmDeleteForEveryone = async () => {
     if (!deleteTargets) return;
-    setDeletingMsgs(true);
+    setDeletingMode('everyone');
     setError(null);
     try {
       await deleteMessagesForEveryone(
@@ -621,7 +621,7 @@ export function ChatPage() {
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not delete messages for everyone.');
     } finally {
-      setDeletingMsgs(false);
+      setDeletingMode(null);
     }
   };
 
@@ -757,7 +757,13 @@ export function ChatPage() {
       : memberMap.get(target.peerUserId) || 'Direct Message';
 
   return (
-    <div className="mx-auto flex h-[calc(100vh-9.5rem)] max-w-6xl overflow-hidden rounded-2xl border border-border-subtle bg-bg-surface md:h-[calc(100vh-3.5rem)]">
+    <div
+      onClick={() => {
+        if (openMenuMsgId) setOpenMenuMsgId(null);
+        if (attachMenuOpen) setAttachMenuOpen(false);
+      }}
+      className="mx-auto flex h-[calc(100dvh-10.5rem)] max-w-6xl overflow-hidden rounded-2xl border border-border-subtle bg-bg-surface md:h-[calc(100dvh-3.5rem)]"
+    >
       {/* Left Thread List (Group Chat + 1-on-1 DMs) */}
       <aside
         className={`w-full shrink-0 flex-col border-r border-border-subtle bg-bg-canvas md:flex md:w-72 ${
@@ -855,8 +861,8 @@ export function ChatPage() {
       >
         {/* Chat Header (or Selection Mode Bar) */}
         {selectionMode ? (
-          <header className="flex items-center justify-between gap-2 border-b border-border-subtle bg-accent-soft px-4 py-3 text-xs text-accent-soft-text">
-            <div className="flex items-center gap-2.5">
+          <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle bg-accent-soft px-3 py-2.5 text-xs text-accent-soft-text sm:px-4 sm:py-3">
+            <div className="flex items-center gap-2">
               <button
                 type="button"
                 onClick={exitSelectionMode}
@@ -868,14 +874,14 @@ export function ChatPage() {
               <span className="font-semibold">{selectedMsgIds.length} selected</span>
             </div>
 
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               {selectedMessages.some(
                 (m) => m.message_type === 'text' && !m.decryptionFailed && m.text
               ) && (
                 <button
                   type="button"
                   onClick={() => handleCopyMessages(selectedMessages)}
-                  className="inline-flex items-center gap-1 rounded-lg bg-bg-surface px-2.5 py-1.5 font-medium text-text-primary hover:bg-bg-subtle cursor-pointer"
+                  className="inline-flex items-center gap-1 rounded-lg bg-bg-surface px-2 py-1 text-[11px] font-medium text-text-primary hover:bg-bg-subtle sm:px-2.5 sm:py-1.5 sm:text-xs cursor-pointer"
                 >
                   <Copy className="h-3.5 w-3.5" />
                   Copy
@@ -885,7 +891,7 @@ export function ChatPage() {
                 type="button"
                 disabled={selectedMessages.length === 0}
                 onClick={() => setForwardTargets(selectedMessages)}
-                className="inline-flex items-center gap-1 rounded-lg bg-bg-surface px-2.5 py-1.5 font-medium text-text-primary hover:bg-bg-subtle disabled:opacity-50 cursor-pointer"
+                className="inline-flex items-center gap-1 rounded-lg bg-bg-surface px-2 py-1 text-[11px] font-medium text-text-primary hover:bg-bg-subtle disabled:opacity-50 sm:px-2.5 sm:py-1.5 sm:text-xs cursor-pointer"
               >
                 <Forward className="h-3.5 w-3.5" />
                 Forward
@@ -894,7 +900,7 @@ export function ChatPage() {
                 type="button"
                 disabled={selectedMessages.length === 0}
                 onClick={() => setDeleteTargets(selectedMessages)}
-                className="inline-flex items-center gap-1 rounded-lg bg-red-600 px-2.5 py-1.5 font-medium text-white hover:bg-red-700 disabled:opacity-50 cursor-pointer"
+                className="inline-flex items-center gap-1 rounded-lg bg-red-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-red-700 disabled:opacity-50 sm:px-2.5 sm:py-1.5 sm:text-xs cursor-pointer"
               >
                 <Trash2 className="h-3.5 w-3.5" />
                 Delete
@@ -1232,7 +1238,10 @@ export function ChatPage() {
             <button
               type="button"
               disabled={!activeAesKey || uploadingAttachment}
-              onClick={() => setAttachMenuOpen((prev) => !prev)}
+              onClick={(e) => {
+                e.stopPropagation();
+                setAttachMenuOpen((prev) => !prev);
+              }}
               aria-label="Attach encrypted image, document, or file"
               title="Attach encrypted image, document, or file (max 10 MB)"
               className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-border-subtle bg-bg-surface text-text-secondary transition-colors ${
@@ -1334,7 +1343,7 @@ export function ChatPage() {
           canDeleteForEveryone={deleteTargets.every(
             (m) => m.sender_id === user?.id || activeRole === 'owner'
           )}
-          deleting={deletingMsgs}
+          deletingMode={deletingMode}
           onCancel={() => setDeleteTargets(null)}
           onDeleteForMe={handleConfirmDeleteForMe}
           onDeleteForEveryone={handleConfirmDeleteForEveryone}
