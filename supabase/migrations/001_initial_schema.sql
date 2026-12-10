@@ -244,7 +244,7 @@ grant execute on function public.join_workspace_by_code(text) to authenticated;
 -- 5. ENABLE ROW LEVEL SECURITY, TABLE GRANTS & POLICIES
 -- ----------------------------------------------------------------------------
 
-grant usage on schema public to anon, authenticated;
+grant usage on schema public to anon, authenticated, service_role;
 
 grant select, insert, update, delete on table
   public.profiles,
@@ -256,6 +256,17 @@ grant select, insert, update, delete on table
   public.documents,
   public.push_subscriptions
 to authenticated;
+
+grant all on table
+  public.profiles,
+  public.workspaces,
+  public.workspace_members,
+  public.tasks,
+  public.task_assignees,
+  public.folders,
+  public.documents,
+  public.push_subscriptions
+to service_role;
 
 alter table public.profiles enable row level security;
 alter table public.workspaces enable row level security;
