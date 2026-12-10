@@ -266,21 +266,6 @@ export async function createOrResetDmThreadKeys(params: {
   peerUserId: string;
   peerPublicKey: UserChatKey;
 }): Promise<{ threadId: string; aesKey: CryptoKey }> {
-  let threadId = params.existingThreadId;
-
-  if (!threadId) {
-    const { data: createdThread, error: threadError } = await supabase
-      .from('chat_threads')
-      .insert({ workspace_id: null, type: 'dm', created_by: params.myUserId })
-      .select()
-      .single();
-
-    if (threadError || !createdThread) {
-      throw new Error(threadError?.message ?? 'Could not create DM thread.');
-    }
-    threadId = createdThread.id as string;
-  }
-
   const aesKey = await generateThreadAesKey();
 
   const [myWrapped, peerWrapped] = await Promise.all([
@@ -298,33 +283,20 @@ export async function createOrResetDmThreadKeys(params: {
     }),
   ]);
 
-  const { error: keysError } = await supabase.from('chat_thread_keys').upsert(
-    [
-      {
-        thread_id: threadId,
-        user_id: params.myUserId,
-        encrypted_aes_key: myWrapped,
-        wrapped_for_device_key_id: params.myDeviceKey.deviceKeyId,
-        status: 'active',
-        updated_at: new Date().toISOString(),
-      },
-      {
-        thread_id: threadId,
-        user_id: params.peerUserId,
-        encrypted_aes_key: peerWrapped,
-        wrapped_for_device_key_id: params.peerPublicKey.device_key_id,
-        status: 'active',
-        updated_at: new Date().toISOString(),
-      },
-    ],
-    { onConflict: 'thread_id,user_id' }
-  );
+  const { data: threadId, error } = await supabase.rpc('create_or_update_dm_thread', {
+    p_peer_user_id: params.peerUserId,
+    p_my_encrypted_key: myWrapped,
+    p_my_device_key_id: params.myDeviceKey.deviceKeyId,
+    p_peer_encrypted_key: peerWrapped,
+    p_peer_device_key_id: params.peerPublicKey.device_key_id,
+    p_existing_thread_id: params.existingThreadId ?? null,
+  });
 
-  if (keysError) {
-    throw new Error(keysError.message);
+  if (error || !threadId) {
+    throw new Error(error?.message ?? 'Could not create DM thread.');
   }
 
-  return { threadId, aesKey };
+  return { threadId: threadId as string, aesKey };
 }
 
 export async function rewrapDmKeyForPeer(params: {
