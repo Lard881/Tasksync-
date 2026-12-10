@@ -117,9 +117,6 @@ export function ChatPage() {
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const resolvingRef = useRef(false);
   const activePeerIdsInThreadRef = useRef<Set<string>>(new Set());
-  const imageInputRef = useRef<HTMLInputElement | null>(null);
-  const documentInputRef = useRef<HTMLInputElement | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const myDisplayName =
     profile?.full_name ||
@@ -1384,65 +1381,40 @@ export function ChatPage() {
                 <p className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-text-muted">
                   Send Encrypted
                 </p>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    imageInputRef.current?.click();
-                  }}
-                  className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-text-primary hover:bg-bg-subtle cursor-pointer"
-                >
+                <label className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-text-primary hover:bg-bg-subtle cursor-pointer">
                   <ImageIcon className="h-4 w-4 text-accent-primary" />
                   <span>Image</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    documentInputRef.current?.click();
-                  }}
-                  className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-text-primary hover:bg-bg-subtle cursor-pointer"
-                >
+                  <input
+                    type="file"
+                    accept="image/*"
+                    disabled={!activeAesKey || uploadingAttachment}
+                    onChange={(e) => handlePickAttachment(e, 'image')}
+                    className="sr-only"
+                  />
+                </label>
+                <label className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-text-primary hover:bg-bg-subtle cursor-pointer">
                   <FileText className="h-4 w-4 text-emerald-500" />
                   <span>Document</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    fileInputRef.current?.click();
-                  }}
-                  className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-text-primary hover:bg-bg-subtle cursor-pointer"
-                >
+                  <input
+                    type="file"
+                    accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv,.rtf,.odt,.ods"
+                    disabled={!activeAesKey || uploadingAttachment}
+                    onChange={(e) => handlePickAttachment(e, 'document')}
+                    className="sr-only"
+                  />
+                </label>
+                <label className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-text-primary hover:bg-bg-subtle cursor-pointer">
                   <FileIcon className="h-4 w-4 text-text-secondary" />
                   <span>File</span>
-                </button>
+                  <input
+                    type="file"
+                    disabled={!activeAesKey || uploadingAttachment}
+                    onChange={(e) => handlePickAttachment(e, 'file')}
+                    className="sr-only"
+                  />
+                </label>
               </div>
             )}
-
-            <input
-              ref={imageInputRef}
-              type="file"
-              accept="image/*"
-              disabled={!activeAesKey || uploadingAttachment}
-              onChange={(e) => handlePickAttachment(e, 'image')}
-              className="hidden"
-            />
-            <input
-              ref={documentInputRef}
-              type="file"
-              accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv,.rtf,.odt,.ods"
-              disabled={!activeAesKey || uploadingAttachment}
-              onChange={(e) => handlePickAttachment(e, 'document')}
-              className="hidden"
-            />
-            <input
-              ref={fileInputRef}
-              type="file"
-              disabled={!activeAesKey || uploadingAttachment}
-              onChange={(e) => handlePickAttachment(e, 'file')}
-              className="hidden"
-            />
           </div>
 
           <input
