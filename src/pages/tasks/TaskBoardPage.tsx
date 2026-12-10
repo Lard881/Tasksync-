@@ -13,6 +13,7 @@ import {
 import { useAuth } from '../../context/AuthContext';
 import { useWorkspace } from '../../context/WorkspaceContext';
 import { useWorkspaceLiveSync } from '../../hooks/useWorkspaceLiveSync';
+import { getCachedTasks, setCachedTasks } from '../../lib/viewCache';
 import {
   claimTask,
   fetchWorkspaceTasks,
@@ -40,10 +41,12 @@ const COLUMNS: { id: TaskStatus; title: string }[] = [
 
 export function TaskBoardPage({ activeFilter, onFilterChange }: TaskBoardPageProps) {
   const navigate = useNavigate();
-  const { user } = useAuth();
+  const { user, profile } = useAuth();
   const { activeWorkspace, loadingWorkspaces } = useWorkspace();
 
-  const [tasks, setTasks] = useState<TaskWithAssignees[]>([]);
+  const [tasks, setTasks] = useState<TaskWithAssignees[]>(() =>
+    activeWorkspace?.id ? getCachedTasks(activeWorkspace.id) ?? [] : []
+  );
   const [loadingTasks, setLoadingTasks] = useState(false);
   const [claimingId, setClaimingId] = useState<string | null>(null);
   const [startingId, setStartingId] = useState<string | null>(null);
@@ -60,17 +63,24 @@ export function TaskBoardPage({ activeFilter, onFilterChange }: TaskBoardPagePro
         return;
       }
 
-      if (!silent) setLoadingTasks(true);
+      const cached = getCachedTasks(activeWorkspace.id);
+      if (cached) {
+        setTasks(cached);
+      }
+
+      const shouldShowLoader = !silent && !cached;
+      if (shouldShowLoader) setLoadingTasks(true);
       setError(null);
       try {
         const data = await fetchWorkspaceTasks(activeWorkspace.id);
+        setCachedTasks(activeWorkspace.id, data);
         setTasks(data);
       } catch (err) {
-        if (!silent) {
+        if (!silent && !cached) {
           setError(err instanceof Error ? err.message : 'Could not load tasks.');
         }
       } finally {
-        if (!silent) setLoadingTasks(false);
+        if (shouldShowLoader) setLoadingTasks(false);
       }
     },
     [activeWorkspace?.id]
@@ -121,30 +131,67 @@ export function TaskBoardPage({ activeFilter, onFilterChange }: TaskBoardPagePro
     }
 
     const previousStatus = task.status;
-    setTasks((prev) =>
-      prev.map((t) => (t.id === task.id ? { ...t, status: targetStatus } : t))
-    );
+    setTasks((prev) => {
+      const next = prev.map((t) => (t.id === task.id ? { ...t, status: targetStatus } : t));
+      if (activeWorkspace?.id) setCachedTasks(activeWorkspace.id, next);
+      return next;
+    });
     setError(null);
     try {
       await updateTaskStatus(task.id, targetStatus);
+      void loadTasks(true);
     } catch (err) {
-      setTasks((prev) =>
-        prev.map((t) => (t.id === task.id ? { ...t, status: previousStatus } : t))
-      );
+      setTasks((prev) => {
+        const rolledBack = prev.map((t) =>
+          t.id === task.id ? { ...t, status: previousStatus } : t
+        );
+        if (activeWorkspace?.id) setCachedTasks(activeWorkspace.id, rolledBack);
+        return rolledBack;
+      });
       setError(err instanceof Error ? err.message : 'Could not move task.');
     }
   };
 
   const handleClaim = async (e: MouseEvent, task: TaskWithAssignees) => {
     e.stopPropagation();
-    if (!user?.id) return;
+    if (!user?.id || !activeWorkspace?.id) return;
 
-    setClaimingId(task.id);
+    const previousTasks = tasks;
+    const nextStatus: TaskStatus = task.status === 'todo' ? 'in_progress' : task.status;
+    setTasks((prev) => {
+      const next = prev.map((t) =>
+        t.id === task.id
+          ? {
+              ...t,
+              status: nextStatus,
+              assignees: t.assignees.some((a) => a.user_id === user.id)
+                ? t.assignees
+                : [
+                    ...t.assignees,
+                    {
+                      task_id: task.id,
+                      user_id: user.id,
+                      assigned_at: new Date().toISOString(),
+                      profile: {
+                        id: user.id,
+                        full_name: profile?.full_name ?? 'You',
+                        avatar_url: profile?.avatar_url ?? null,
+                      },
+                    },
+                  ],
+            }
+          : t
+      );
+      setCachedTasks(activeWorkspace.id, next);
+      return next;
+    });
     setError(null);
     try {
       await claimTask(task.id, user.id, task.status);
-      await loadTasks();
+      void loadTasks(true);
     } catch (err) {
+      setTasks(previousTasks);
+      setCachedTasks(activeWorkspace.id, previousTasks);
       setError(err instanceof Error ? err.message : 'Could not claim task.');
     } finally {
       setClaimingId(null);
@@ -153,12 +200,23 @@ export function TaskBoardPage({ activeFilter, onFilterChange }: TaskBoardPagePro
 
   const handleStartTask = async (e: MouseEvent, taskId: string) => {
     e.stopPropagation();
-    setStartingId(taskId);
+    if (!activeWorkspace?.id) return;
+
+    const previousTasks = tasks;
+    setTasks((prev) => {
+      const next = prev.map((t) =>
+        t.id === taskId ? { ...t, status: 'in_progress' as TaskStatus } : t
+      );
+      setCachedTasks(activeWorkspace.id, next);
+      return next;
+    });
     setError(null);
     try {
       await updateTaskStatus(taskId, 'in_progress');
-      await loadTasks();
+      void loadTasks(true);
     } catch (err) {
+      setTasks(previousTasks);
+      setCachedTasks(activeWorkspace.id, previousTasks);
       setError(err instanceof Error ? err.message : 'Could not start task.');
     } finally {
       setStartingId(null);

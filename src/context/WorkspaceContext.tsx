@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
@@ -11,6 +12,7 @@ import { useAuth } from './AuthContext';
 import { supabase } from '../lib/supabase';
 import { triggerPushNotification } from '../lib/pushClient';
 import { generateInviteCode } from '../lib/workspaceHelpers';
+import { clearAllViewCache } from '../lib/viewCache';
 import { useWorkspaceLiveSync } from '../hooks/useWorkspaceLiveSync';
 import type { Profile, Workspace, WorkspaceRole } from '../types/database';
 
@@ -35,7 +37,7 @@ interface WorkspaceContextValue {
   loadingWorkspaces: boolean;
   loadingMembers: boolean;
   selectWorkspace: (workspaceId: string) => void;
-  refreshWorkspaces: () => Promise<void>;
+  refreshWorkspaces: (silent?: boolean) => Promise<void>;
   refreshMembers: (silent?: boolean) => Promise<void>;
   createWorkspace: (name: string) => Promise<WorkspaceWithRole>;
   joinWorkspaceByCode: (code: string) => Promise<{ id: string; name: string }>;
@@ -59,6 +61,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [members, setMembers] = useState<WorkspaceMemberWithProfile[]>([]);
   const [loadingWorkspaces, setLoadingWorkspaces] = useState(false);
   const [loadingMembers, setLoadingMembers] = useState(false);
+  const hasLoadedWorkspacesRef = useRef(false);
+  const membersCacheRef = useRef<Map<string, WorkspaceMemberWithProfile[]>>(new Map());
 
   const selectWorkspace = useCallback(
     (workspaceId: string) => {
@@ -70,26 +74,37 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     [user?.id]
   );
 
-  const refreshWorkspaces = useCallback(async () => {
-    if (!user?.id) {
-      setWorkspaces([]);
-      setActiveWorkspaceId(null);
-      setMembers([]);
-      return;
-    }
+  const refreshWorkspaces = useCallback(
+    async (silent = false) => {
+      if (!user?.id) {
+        setWorkspaces([]);
+        setActiveWorkspaceId(null);
+        setMembers([]);
+        hasLoadedWorkspacesRef.current = false;
+        membersCacheRef.current.clear();
+        clearAllViewCache();
+        return;
+      }
 
-    setLoadingWorkspaces(true);
-    const { data, error } = await supabase
-      .from('workspace_members')
-      .select('role, workspaces ( id, name, invite_code, created_by, created_at )')
-      .eq('user_id', user.id)
-      .order('joined_at', { ascending: true });
+      const shouldShowLoader = !silent && !hasLoadedWorkspacesRef.current;
+      if (shouldShowLoader) {
+        setLoadingWorkspaces(true);
+      }
+      const { data, error } = await supabase
+        .from('workspace_members')
+        .select('role, workspaces ( id, name, invite_code, created_by, created_at )')
+        .eq('user_id', user.id)
+        .order('joined_at', { ascending: true });
 
-    setLoadingWorkspaces(false);
+      if (shouldShowLoader) {
+        setLoadingWorkspaces(false);
+      }
 
-    if (error || !data) {
-      return;
-    }
+      if (error || !data) {
+        return;
+      }
+
+      hasLoadedWorkspacesRef.current = true;
 
     const mapped: WorkspaceWithRole[] = [];
     for (const row of data as unknown as Array<{
@@ -143,14 +158,20 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       return;
     }
 
-    if (!silent) setLoadingMembers(true);
+    const cached = membersCacheRef.current.get(activeWorkspace.id);
+    if (cached) {
+      setMembers(cached);
+    }
+
+    const shouldShowLoader = !silent && !cached;
+    if (shouldShowLoader) setLoadingMembers(true);
     const { data, error } = await supabase
       .from('workspace_members')
       .select('id, workspace_id, user_id, role, joined_at, profiles ( id, full_name, avatar_url )')
       .eq('workspace_id', activeWorkspace.id)
       .order('joined_at', { ascending: true });
 
-    if (!silent) setLoadingMembers(false);
+    if (shouldShowLoader) setLoadingMembers(false);
 
     if (error || !data) {
       return;
@@ -177,6 +198,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       profile: Array.isArray(row.profiles) ? row.profiles[0] ?? null : row.profiles,
     }));
 
+    membersCacheRef.current.set(activeWorkspace.id, mapped);
     setMembers(mapped);
   }, [activeWorkspace?.id]);
 
@@ -189,7 +211,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     tables: ['workspace_members'],
     onSync: () => {
       void refreshMembers(true);
-      void refreshWorkspaces();
+      void refreshWorkspaces(true);
     },
   });
 

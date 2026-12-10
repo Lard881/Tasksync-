@@ -63,6 +63,12 @@ import {
   type DeviceKeyRecord,
 } from '../lib/chatCrypto';
 import { validateFileSize } from '../lib/documentsApi';
+import {
+  getCachedChatBootstrap,
+  getCachedThreadMessages,
+  setCachedChatBootstrap,
+  setCachedThreadMessages,
+} from '../lib/viewCache';
 import { getInitials } from '../components/tasks/TaskBadges';
 import { EncryptedAttachment } from '../components/chat/EncryptedAttachment';
 import { AttachmentPreviewModal } from '../components/chat/AttachmentPreviewModal';
@@ -81,11 +87,23 @@ export function ChatPage() {
   const [target, setTarget] = useState<SelectedChatTarget>({ kind: 'group' });
   const [mobileShowThread, setMobileShowThread] = useState(false);
 
-  const [deviceKey, setDeviceKey] = useState<DeviceKeyRecord | null>(null);
-  const [globalTeammates, setGlobalTeammates] = useState<GlobalTeammate[]>([]);
-  const [userChatKeys, setUserChatKeys] = useState<Map<string, UserChatKey[]>>(new Map());
-  const [threads, setThreads] = useState<ChatThreadWithKeys[]>([]);
-  const [loadingChatState, setLoadingChatState] = useState(true);
+  const initialChatCache = activeWorkspace?.id
+    ? getCachedChatBootstrap(activeWorkspace.id)
+    : undefined;
+
+  const [deviceKey, setDeviceKey] = useState<DeviceKeyRecord | null>(
+    initialChatCache?.deviceKey ?? null
+  );
+  const [globalTeammates, setGlobalTeammates] = useState<GlobalTeammate[]>(
+    initialChatCache?.globalTeammates ?? []
+  );
+  const [userChatKeys, setUserChatKeys] = useState<Map<string, UserChatKey[]>>(
+    initialChatCache?.userChatKeys ?? new Map()
+  );
+  const [threads, setThreads] = useState<ChatThreadWithKeys[]>(
+    initialChatCache?.threads ?? []
+  );
+  const [loadingChatState, setLoadingChatState] = useState(!initialChatCache);
 
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [activeAesKey, setActiveAesKey] = useState<CryptoKey | null>(null);
@@ -147,7 +165,16 @@ export function ChatPage() {
         return;
       }
 
-      if (!silent) setLoadingChatState(true);
+      const cached = getCachedChatBootstrap(activeWorkspace.id);
+      if (cached) {
+        setDeviceKey(cached.deviceKey);
+        setGlobalTeammates(cached.globalTeammates);
+        setUserChatKeys(cached.userChatKeys);
+        setThreads(cached.threads);
+      }
+
+      const shouldShowLoader = !silent && !cached;
+      if (shouldShowLoader) setLoadingChatState(true);
       try {
         const [localKey, allTeammates, wsThreads] = await Promise.all([
           ensurePublishedChatIdentity(user.id),
@@ -164,16 +191,22 @@ export function ChatPage() {
         ];
         const peerKeys = await fetchWorkspaceUserChatKeys(allUserIds);
 
+        setCachedChatBootstrap(activeWorkspace.id, {
+          deviceKey: localKey,
+          threads: wsThreads,
+          userChatKeys: peerKeys,
+          globalTeammates: allTeammates,
+        });
         setDeviceKey(localKey);
         setGlobalTeammates(allTeammates);
         setUserChatKeys(peerKeys);
         setThreads(wsThreads);
       } catch (err) {
-        if (!silent) {
+        if (!silent && !cached) {
           setError(err instanceof Error ? err.message : 'Could not initialize encrypted chat.');
         }
       } finally {
-        if (!silent) setLoadingChatState(false);
+        if (shouldShowLoader) setLoadingChatState(false);
       }
     },
     [user?.id, activeWorkspace?.id, members]
@@ -456,20 +489,27 @@ export function ChatPage() {
         return;
       }
 
-      if (!silent) setLoadingMessages(true);
+      const cached = getCachedThreadMessages(activeThreadId);
+      if (cached) {
+        setMessages(cached);
+      }
+
+      const shouldShowLoader = !silent && !cached;
+      if (shouldShowLoader) setLoadingMessages(true);
       try {
         const decrypted = await fetchAndDecryptThreadMessages(
           activeThreadId,
           activeAesKey,
           user?.id
         );
+        setCachedThreadMessages(activeThreadId, decrypted);
         setMessages(decrypted);
       } catch (err) {
-        if (!silent) {
+        if (!silent && !cached) {
           setError(err instanceof Error ? err.message : 'Could not load messages.');
         }
       } finally {
-        if (!silent) setLoadingMessages(false);
+        if (shouldShowLoader) setLoadingMessages(false);
       }
     },
     [activeThreadId, activeAesKey, user?.id]
@@ -681,18 +721,23 @@ export function ChatPage() {
   };
 
   const handleConfirmDeleteForMe = async () => {
-    if (!deleteTargets || !user?.id) return;
-    setDeletingMode('me');
+    if (!deleteTargets || !user?.id || !activeThreadId) return;
+    const targetIds = new Set(deleteTargets.map((m) => m.id));
+    const previousMessages = messages;
+    setMessages((prev) => {
+      const next = prev.filter((m) => !targetIds.has(m.id));
+      setCachedThreadMessages(activeThreadId, next);
+      return next;
+    });
+    setDeleteTargets(null);
+    exitSelectionMode();
     setError(null);
     try {
-      await deleteMessagesForMe(
-        deleteTargets.map((m) => m.id),
-        user.id
-      );
-      setDeleteTargets(null);
-      exitSelectionMode();
-      await loadMessages(true);
+      await deleteMessagesForMe([...targetIds], user.id);
+      void loadMessages(true);
     } catch (err) {
+      setMessages(previousMessages);
+      setCachedThreadMessages(activeThreadId, previousMessages);
       setError(err instanceof Error ? err.message : 'Could not delete messages.');
     } finally {
       setDeletingMode(null);
@@ -700,17 +745,27 @@ export function ChatPage() {
   };
 
   const handleConfirmDeleteForEveryone = async () => {
-    if (!deleteTargets) return;
-    setDeletingMode('everyone');
+    if (!deleteTargets || !activeThreadId) return;
+    const targetIds = new Set(deleteTargets.map((m) => m.id));
+    const payload = deleteTargets.map((m) => ({
+      id: m.id,
+      attachment_path: m.attachment_path,
+    }));
+    const previousMessages = messages;
+    setMessages((prev) => {
+      const next = prev.filter((m) => !targetIds.has(m.id));
+      setCachedThreadMessages(activeThreadId, next);
+      return next;
+    });
+    setDeleteTargets(null);
+    exitSelectionMode();
     setError(null);
     try {
-      await deleteMessagesForEveryone(
-        deleteTargets.map((m) => ({ id: m.id, attachment_path: m.attachment_path }))
-      );
-      setDeleteTargets(null);
-      exitSelectionMode();
-      await loadMessages(true);
+      await deleteMessagesForEveryone(payload);
+      void loadMessages(true);
     } catch (err) {
+      setMessages(previousMessages);
+      setCachedThreadMessages(activeThreadId, previousMessages);
       setError(err instanceof Error ? err.message : 'Could not delete messages for everyone.');
     } finally {
       setDeletingMode(null);
@@ -740,10 +795,29 @@ export function ChatPage() {
 
     const textToSend = draftText.trim();
     const replyPayload = replyingTo ?? undefined;
+    const optimisticId = `optimistic-${Date.now()}`;
+    const optimisticMsg: DecryptedChatMessage = {
+      id: optimisticId,
+      thread_id: activeThreadId,
+      sender_id: user.id,
+      message_type: 'text',
+      text: textToSend,
+      replyTo: replyPayload,
+      attachment_path: null,
+      attachment_iv: '',
+      attachment_meta: null,
+      created_at: new Date().toISOString(),
+    };
+
     setDraftText('');
     setReplyingTo(null);
-    setSending(true);
     setError(null);
+    setMessages((prev) => {
+      const next = [...prev, optimisticMsg];
+      setCachedThreadMessages(activeThreadId, next);
+      return next;
+    });
+
     try {
       await sendEncryptedTextMessage({
         workspaceId: activeWorkspace.id,
@@ -757,8 +831,13 @@ export function ChatPage() {
         text: textToSend,
         replyTo: replyPayload,
       });
-      await loadMessages(true);
+      void loadMessages(true);
     } catch (err) {
+      setMessages((prev) => {
+        const rolledBack = prev.filter((m) => m.id !== optimisticId);
+        setCachedThreadMessages(activeThreadId, rolledBack);
+        return rolledBack;
+      });
       setDraftText(textToSend);
       setReplyingTo(replyPayload ?? null);
       setError(err instanceof Error ? err.message : 'Could not send message.');

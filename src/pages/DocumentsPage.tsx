@@ -31,6 +31,7 @@ import {
   uploadFileDocument,
   validateFileSize,
 } from '../lib/documentsApi';
+import { getCachedVault, setCachedVault } from '../lib/viewCache';
 import type { DocumentItem, Folder } from '../types/database';
 
 export function DocumentsPage() {
@@ -40,8 +41,12 @@ export function DocumentsPage() {
 
   const currentFolderId = searchParams.get('folder');
 
-  const [folders, setFolders] = useState<Folder[]>([]);
-  const [documents, setDocuments] = useState<DocumentItem[]>([]);
+  const [folders, setFolders] = useState<Folder[]>(() =>
+    activeWorkspace?.id ? getCachedVault(activeWorkspace.id)?.folders ?? [] : []
+  );
+  const [documents, setDocuments] = useState<DocumentItem[]>(() =>
+    activeWorkspace?.id ? getCachedVault(activeWorkspace.id)?.documents ?? [] : []
+  );
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -69,21 +74,32 @@ export function DocumentsPage() {
         return;
       }
 
-      if (!silent) setLoading(true);
+      const cached = getCachedVault(activeWorkspace.id);
+      if (cached) {
+        setFolders(cached.folders);
+        setDocuments(cached.documents);
+      }
+
+      const shouldShowLoader = !silent && !cached;
+      if (shouldShowLoader) setLoading(true);
       if (!silent) setError(null);
       try {
         const [fetchedFolders, fetchedDocs] = await Promise.all([
           fetchWorkspaceFolders(activeWorkspace.id),
           fetchWorkspaceDocuments(activeWorkspace.id),
         ]);
+        setCachedVault(activeWorkspace.id, {
+          folders: fetchedFolders,
+          documents: fetchedDocs,
+        });
         setFolders(fetchedFolders);
         setDocuments(fetchedDocs);
       } catch (err) {
-        if (!silent) {
+        if (!silent && !cached) {
           setError(err instanceof Error ? err.message : 'Could not load documents vault.');
         }
       } finally {
-        if (!silent) setLoading(false);
+        if (shouldShowLoader) setLoading(false);
       }
     },
     [activeWorkspace?.id]
@@ -176,7 +192,7 @@ export function DocumentsPage() {
       });
       setNewFolderName('');
       setNewFolderOpen(false);
-      await loadVault();
+      void loadVault(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not create folder.');
     } finally {
@@ -201,15 +217,20 @@ export function DocumentsPage() {
     setError(null);
     try {
       for (const file of picked) {
-        await uploadFileDocument({
+        const created = await uploadFileDocument({
           workspaceId: activeWorkspace.id,
           folderId: currentFolder?.id ?? null,
           taskId: currentFolder?.task_id ?? null,
           file,
           uploadedBy: user.id,
         });
+        setDocuments((prev) => {
+          const next = [created, ...prev];
+          setCachedVault(activeWorkspace.id, { folders, documents: next });
+          return next;
+        });
       }
-      await loadVault();
+      void loadVault(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not upload file.');
     } finally {
@@ -224,7 +245,7 @@ export function DocumentsPage() {
     setSavingLink(true);
     setError(null);
     try {
-      await createLinkDocument({
+      const created = await createLinkDocument({
         workspaceId: activeWorkspace.id,
         folderId: currentFolder?.id ?? null,
         taskId: currentFolder?.task_id ?? null,
@@ -232,10 +253,15 @@ export function DocumentsPage() {
         url: linkUrl,
         uploadedBy: user.id,
       });
+      setDocuments((prev) => {
+        const next = [created, ...prev];
+        setCachedVault(activeWorkspace.id, { folders, documents: next });
+        return next;
+      });
       setLinkName('');
       setLinkUrl('');
       setAddLinkOpen(false);
-      await loadVault();
+      void loadVault(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not save link.');
     } finally {
@@ -275,7 +301,7 @@ export function DocumentsPage() {
     try {
       await deleteFolderWithFiles(folderId, folders, documents);
       setConfirmDeleteFolderId(null);
-      await loadVault();
+      void loadVault(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not delete folder.');
     } finally {
