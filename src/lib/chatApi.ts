@@ -271,7 +271,7 @@ export async function createOrResetDmThreadKeys(params: {
   if (!threadId) {
     const { data: createdThread, error: threadError } = await supabase
       .from('chat_threads')
-      .insert({ workspace_id: null, type: 'dm' })
+      .insert({ workspace_id: null, type: 'dm', created_by: params.myUserId })
       .select()
       .single();
 
