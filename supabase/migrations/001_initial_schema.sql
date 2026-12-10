@@ -184,6 +184,31 @@ as $$
   );
 $$;
 
+create or replace function public.can_manage_task_assignees(p_task_id uuid, p_target_user_id uuid)
+returns boolean
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select exists (
+    select 1
+    from public.tasks t
+    where t.id = p_task_id
+      and (
+        public.is_workspace_owner(t.workspace_id)
+        or t.created_by = auth.uid()
+        or (
+          public.is_workspace_member(t.workspace_id)
+          and p_target_user_id = auth.uid()
+          and not exists (
+            select 1 from public.task_assignees ta where ta.task_id = p_task_id
+          )
+        )
+      )
+  );
+$$;
+
 -- 4. JOIN WORKSPACE BY CODE RPC (SECURITY DEFINER)
 -- ----------------------------------------------------------------------------
 -- Allows authenticated users to join via a 6-char invite code without exposing
@@ -393,23 +418,19 @@ create policy "Workspace members can view task assignees"
     )
   );
 
-create policy "Workspace members can assign tasks"
+create policy "Owners, creators, or claimers on open tasks can assign"
   on public.task_assignees for insert
   to authenticated
-  with check (
-    exists (
-      select 1 from public.tasks t
-      where t.id = task_id and public.is_workspace_member(t.workspace_id)
-    )
-  );
+  with check (public.can_manage_task_assignees(task_id, user_id));
 
-create policy "Workspace members can unassign tasks"
+create policy "Only owners or task creators can unassign tasks"
   on public.task_assignees for delete
   to authenticated
   using (
     exists (
       select 1 from public.tasks t
-      where t.id = task_id and public.is_workspace_member(t.workspace_id)
+      where t.id = task_id
+        and (public.is_workspace_owner(t.workspace_id) or t.created_by = auth.uid())
     )
   );
 

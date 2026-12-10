@@ -23,9 +23,10 @@ export function EditTaskPage() {
   const { taskId = '' } = useParams();
   const navigate = useNavigate();
   const { user } = useAuth();
-  const { members } = useWorkspace();
+  const { activeRole, members } = useWorkspace();
 
   const [loading, setLoading] = useState(true);
+  const [createdBy, setCreatedBy] = useState<string | null>(null);
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [status, setStatus] = useState<TaskStatus>('todo');
@@ -53,6 +54,7 @@ export function EditTaskPage() {
         setPriority(task.priority);
         setDueDate(task.due_date ?? '');
         setAssigneeIds(task.assignees.map((a) => a.user_id));
+        setCreatedBy(task.created_by);
       } catch (err) {
         if (active) {
           setError(err instanceof Error ? err.message : 'Could not load task.');
@@ -99,6 +101,24 @@ export function EditTaskPage() {
     return (
       <div className="flex justify-center py-16">
         <Loader2 className="h-7 w-7 animate-spin text-accent-primary" />
+      </div>
+    );
+  }
+
+  const canEdit = activeRole === 'owner' || createdBy === user?.id;
+  if (!canEdit) {
+    return (
+      <div className="mx-auto max-w-lg rounded-2xl border border-border-subtle bg-bg-surface p-6 text-center space-y-3">
+        <h1 className="text-base font-semibold text-text-primary">Permission Required</h1>
+        <p className="text-xs text-text-muted">
+          Only the workspace owner or the task creator can edit or reassign this task.
+        </p>
+        <Link
+          to={`/tasks/${taskId}`}
+          className="inline-flex items-center justify-center rounded-lg bg-accent-primary px-4 py-2 text-xs font-medium text-white"
+        >
+          Back to Task Detail
+        </Link>
       </div>
     );
   }

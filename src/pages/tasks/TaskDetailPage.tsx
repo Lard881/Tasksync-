@@ -346,14 +346,16 @@ export function TaskDetailPage() {
               </button>
             )}
 
-            <button
-              type="button"
-              onClick={() => setAssignModalOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-bg-canvas px-3.5 py-2 text-xs font-medium text-text-primary hover:bg-bg-subtle transition-colors cursor-pointer"
-            >
-              <UserPlus className="h-3.5 w-3.5" />
-              Assign Members
-            </button>
+            {canEdit && (
+              <button
+                type="button"
+                onClick={() => setAssignModalOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-bg-canvas px-3.5 py-2 text-xs font-medium text-text-primary hover:bg-bg-subtle transition-colors cursor-pointer"
+              >
+                <UserPlus className="h-3.5 w-3.5" />
+                Assign Members
+              </button>
+            )}
           </div>
         </div>
 
