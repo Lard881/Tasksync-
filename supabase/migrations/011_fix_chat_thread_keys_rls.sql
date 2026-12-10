@@ -49,3 +49,10 @@ create policy "Thread participants can update thread keys"
   to authenticated
   using (public.can_write_chat_thread_key(thread_id))
   with check (public.can_write_chat_thread_key(thread_id));
+
+-- Clean up any empty orphan DM threads left behind before this RLS fix
+delete from public.chat_threads ct
+where ct.type = 'dm'
+  and not exists (
+    select 1 from public.chat_thread_keys ctk where ctk.thread_id = ct.id
+  );
