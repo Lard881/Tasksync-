@@ -2,6 +2,7 @@ import { useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { Loader2, MailCheck, UserPlus } from 'lucide-react';
 import { AuthLayout } from '../../components/auth/AuthLayout';
+import { PasswordInput } from '../../components/auth/PasswordInput';
 import { isSupabaseConfigured, supabase } from '../../lib/supabase';
 
 export function SignUpPage() {
@@ -9,6 +10,7 @@ export function SignUpPage() {
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [needsConfirmation, setNeedsConfirmation] = useState(false);
@@ -24,6 +26,11 @@ export function SignUpPage() {
 
     if (password.length < 6) {
       setError('Password must be at least 6 characters.');
+      return;
+    }
+
+    if (password !== confirmPassword) {
+      setError('Passwords do not match.');
       return;
     }
 
@@ -142,16 +149,32 @@ export function SignUpPage() {
           >
             Password
           </label>
-          <input
+          <PasswordInput
             id="signup-password"
-            type="password"
             required
             minLength={6}
             autoComplete="new-password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             placeholder="At least 6 characters"
-            className="w-full rounded-lg border border-border-subtle bg-bg-canvas px-3.5 py-2.5 text-sm text-text-primary placeholder:text-text-muted focus:border-accent-primary focus:outline-none focus:ring-2 focus:ring-accent-primary/20"
+          />
+        </div>
+
+        <div className="space-y-1.5">
+          <label
+            htmlFor="signup-confirm-password"
+            className="block text-xs font-medium text-text-secondary"
+          >
+            Confirm password
+          </label>
+          <PasswordInput
+            id="signup-confirm-password"
+            required
+            minLength={6}
+            autoComplete="new-password"
+            value={confirmPassword}
+            onChange={(e) => setConfirmPassword(e.target.value)}
+            placeholder="Re-enter your password"
           />
         </div>
 
