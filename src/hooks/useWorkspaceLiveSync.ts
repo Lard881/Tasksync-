@@ -6,7 +6,10 @@ export type SyncTable =
   | 'tasks'
   | 'task_assignees'
   | 'folders'
-  | 'documents';
+  | 'documents'
+  | 'chat_messages'
+  | 'chat_thread_keys'
+  | 'user_chat_keys';
 
 interface UseWorkspaceLiveSyncOptions {
   workspaceId: string | null | undefined;

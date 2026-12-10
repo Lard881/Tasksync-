@@ -19,6 +19,7 @@ import { CreateTaskPage } from './pages/tasks/CreateTaskPage';
 import { TaskDetailPage } from './pages/tasks/TaskDetailPage';
 import { EditTaskPage } from './pages/tasks/EditTaskPage';
 import { SubmitEvidencePage } from './pages/tasks/SubmitEvidencePage';
+import { ChatPage } from './pages/ChatPage';
 import { DocumentsPage } from './pages/DocumentsPage';
 import { MembersPage } from './pages/MembersPage';
 import { SettingsPage } from './pages/SettingsPage';
@@ -92,6 +93,7 @@ export function App() {
                 <Route path="/workspaces/new" element={<CreateWorkspacePage />} />
                 <Route path="/workspaces/join" element={<JoinByCodePage />} />
                 <Route path="/invite" element={<ShareInvitePage />} />
+                <Route path="/chat" element={<ChatPage />} />
                 <Route path="/documents" element={<DocumentsPage />} />
                 <Route path="/members" element={<MembersPage />} />
                 <Route path="/settings" element={<SettingsPage />} />

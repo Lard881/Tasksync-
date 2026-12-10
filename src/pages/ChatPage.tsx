@@ -1,0 +1,858 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type FormEvent,
+} from 'react';
+import { Link } from 'react-router-dom';
+import {
+  ArrowLeft,
+  Building2,
+  Check,
+  Hash,
+  KeyRound,
+  Loader2,
+  Lock,
+  Paperclip,
+  Plus,
+  Send,
+  ShieldCheck,
+} from 'lucide-react';
+import { useAuth } from '../context/AuthContext';
+import { useWorkspace } from '../context/WorkspaceContext';
+import { useWorkspaceLiveSync } from '../hooks/useWorkspaceLiveSync';
+import {
+  approveGroupChatMember,
+  createOrResetDmThreadKeys,
+  fetchAndDecryptThreadMessages,
+  fetchWorkspaceThreads,
+  fetchWorkspaceUserChatKeys,
+  initializeGroupThreadAsOwner,
+  requestGroupChatApproval,
+  rewrapDmKeyForPeer,
+  sendEncryptedAttachmentMessage,
+  sendEncryptedTextMessage,
+  unwrapMyThreadKey,
+  type ChatThreadWithKeys,
+  type DecryptedChatMessage,
+} from '../lib/chatApi';
+import { ensurePublishedChatIdentity, type DeviceKeyRecord } from '../lib/chatCrypto';
+import { validateFileSize } from '../lib/documentsApi';
+import { getInitials } from '../components/tasks/TaskBadges';
+import { EncryptedAttachment } from '../components/chat/EncryptedAttachment';
+import type { UserChatKey } from '../types/database';
+
+type SelectedChatTarget =
+  | { kind: 'group' }
+  | { kind: 'dm'; peerUserId: string };
+
+export function ChatPage() {
+  const { user, profile } = useAuth();
+  const { activeWorkspace, activeRole, members, loadingWorkspaces } = useWorkspace();
+
+  const [target, setTarget] = useState<SelectedChatTarget>({ kind: 'group' });
+  const [mobileShowThread, setMobileShowThread] = useState(false);
+
+  const [deviceKey, setDeviceKey] = useState<DeviceKeyRecord | null>(null);
+  const [userChatKeys, setUserChatKeys] = useState<Map<string, UserChatKey>>(new Map());
+  const [threads, setThreads] = useState<ChatThreadWithKeys[]>([]);
+  const [loadingChatState, setLoadingChatState] = useState(true);
+
+  const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
+  const [activeAesKey, setActiveAesKey] = useState<CryptoKey | null>(null);
+  const [lockMessage, setLockMessage] = useState<string | null>(null);
+  const [messages, setMessages] = useState<DecryptedChatMessage[]>([]);
+  const [loadingMessages, setLoadingMessages] = useState(false);
+
+  const [draftText, setDraftText] = useState('');
+  const [sending, setSending] = useState(false);
+  const [uploadingAttachment, setUploadingAttachment] = useState(false);
+  const [approvingUserId, setApprovingUserId] = useState<string | null>(null);
+  const [approvingAll, setApprovingAll] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const resolvingRef = useRef(false);
+
+  const myDisplayName =
+    profile?.full_name ||
+    (user?.user_metadata?.full_name as string | undefined) ||
+    user?.email?.split('@')[0] ||
+    'Teammate';
+
+  const memberMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const m of members) {
+      map.set(m.user_id, m.profile?.full_name || 'TaskSync Member');
+    }
+    return map;
+  }, [members]);
+
+  const otherMembers = useMemo(
+    () => members.filter((m) => m.user_id !== user?.id),
+    [members, user?.id]
+  );
+
+  const loadIdentityAndThreads = useCallback(
+    async (silent = false) => {
+      if (!user?.id || !activeWorkspace?.id) {
+        setLoadingChatState(false);
+        return;
+      }
+
+      if (!silent) setLoadingChatState(true);
+      try {
+        const memberIds = members.map((m) => m.user_id);
+        const [localKey, peerKeys, wsThreads] = await Promise.all([
+          ensurePublishedChatIdentity(user.id),
+          fetchWorkspaceUserChatKeys(memberIds),
+          fetchWorkspaceThreads(activeWorkspace.id),
+        ]);
+
+        setDeviceKey(localKey);
+        setUserChatKeys(peerKeys);
+        setThreads(wsThreads);
+      } catch (err) {
+        if (!silent) {
+          setError(err instanceof Error ? err.message : 'Could not initialize encrypted chat.');
+        }
+      } finally {
+        if (!silent) setLoadingChatState(false);
+      }
+    },
+    [user?.id, activeWorkspace?.id, members]
+  );
+
+  useEffect(() => {
+    loadIdentityAndThreads();
+  }, [loadIdentityAndThreads]);
+
+  // Resolve the active thread's AES key whenever target, threads, or keys update
+  useEffect(() => {
+    if (!user?.id || !activeWorkspace?.id || !deviceKey || resolvingRef.current) return;
+
+    let active = true;
+    const resolveThreadKey = async () => {
+      resolvingRef.current = true;
+      setError(null);
+
+      try {
+        if (target.kind === 'group') {
+          const groupThread = threads.find((t) => t.type === 'group') ?? null;
+
+          if (!groupThread) {
+            if (activeRole === 'owner') {
+              const init = await initializeGroupThreadAsOwner({
+                workspaceId: activeWorkspace.id,
+                ownerId: user.id,
+                ownerDeviceKey: deviceKey,
+                memberKeys: userChatKeys,
+              });
+              if (!active) return;
+              setActiveThreadId(init.threadId);
+              setActiveAesKey(init.aesKey);
+              setLockMessage(null);
+              void loadIdentityAndThreads(true);
+            } else {
+              if (!active) return;
+              setActiveThreadId(null);
+              setActiveAesKey(null);
+              setMessages([]);
+              setLockMessage(
+                'Waiting for Workspace Owner to grant group chat access on this device.'
+              );
+            }
+            return;
+          }
+
+          const myKeyRow = groupThread.keys.find((k) => k.user_id === user.id) ?? null;
+          const isMyKeyValid = Boolean(
+            myKeyRow &&
+              myKeyRow.status === 'active' &&
+              myKeyRow.encrypted_aes_key &&
+              myKeyRow.wrapped_for_device_key_id === deviceKey.deviceKeyId
+          );
+
+          if (isMyKeyValid && myKeyRow) {
+            const unwrapped = await unwrapMyThreadKey(myKeyRow, deviceKey);
+            if (!active) return;
+            setActiveThreadId(groupThread.id);
+            setActiveAesKey(unwrapped);
+            setLockMessage(null);
+          } else {
+            if (
+              !myKeyRow ||
+              myKeyRow.status !== 'pending_owner_approval' ||
+              myKeyRow.wrapped_for_device_key_id !== deviceKey.deviceKeyId
+            ) {
+              await requestGroupChatApproval({
+                threadId: groupThread.id,
+                userId: user.id,
+                deviceKeyId: deviceKey.deviceKeyId,
+              });
+              void loadIdentityAndThreads(true);
+            }
+
+            if (!active) return;
+            setActiveThreadId(groupThread.id);
+            setActiveAesKey(null);
+            setMessages([]);
+            setLockMessage(
+              'Waiting for Workspace Owner to grant group chat access on this device.'
+            );
+          }
+          return;
+        }
+
+        // 1-on-1 DM Thread Resolution (Peer Auto-Sync)
+        const peerId = target.peerUserId;
+        const peerPublicKey = userChatKeys.get(peerId) ?? null;
+        const dmThread =
+          threads.find(
+            (t) =>
+              t.type === 'dm' &&
+              t.keys.some((k) => k.user_id === user.id) &&
+              t.keys.some((k) => k.user_id === peerId)
+          ) ?? null;
+
+        if (!peerPublicKey) {
+          if (!active) return;
+          setActiveThreadId(dmThread?.id ?? null);
+          setActiveAesKey(null);
+          setMessages([]);
+          const peerName = memberMap.get(peerId) || 'your teammate';
+          setLockMessage(
+            `Waiting for ${peerName} to open Chat once to initialize their encryption key.`
+          );
+          return;
+        }
+
+        if (!dmThread) {
+          const created = await createOrResetDmThreadKeys({
+            workspaceId: activeWorkspace.id,
+            myUserId: user.id,
+            myDeviceKey: deviceKey,
+            peerUserId: peerId,
+            peerPublicKey,
+          });
+          if (!active) return;
+          setActiveThreadId(created.threadId);
+          setActiveAesKey(created.aesKey);
+          setLockMessage(null);
+          void loadIdentityAndThreads(true);
+          return;
+        }
+
+        const myKeyRow = dmThread.keys.find((k) => k.user_id === user.id) ?? null;
+        const peerKeyRow = dmThread.keys.find((k) => k.user_id === peerId) ?? null;
+
+        const isMyKeyValid = Boolean(
+          myKeyRow &&
+            myKeyRow.status === 'active' &&
+            myKeyRow.encrypted_aes_key &&
+            myKeyRow.wrapped_for_device_key_id === deviceKey.deviceKeyId
+        );
+        const isPeerKeyValid = Boolean(
+          peerKeyRow &&
+            peerKeyRow.status === 'active' &&
+            peerKeyRow.encrypted_aes_key &&
+            peerKeyRow.wrapped_for_device_key_id === peerPublicKey.device_key_id
+        );
+
+        if (isMyKeyValid && myKeyRow) {
+          const unwrapped = await unwrapMyThreadKey(myKeyRow, deviceKey);
+          if (!active) return;
+          setActiveThreadId(dmThread.id);
+          setActiveAesKey(unwrapped);
+          setLockMessage(null);
+
+          // Peer Auto-Sync: if teammate switched devices, re-wrap the DM key for them automatically
+          if (!isPeerKeyValid) {
+            await rewrapDmKeyForPeer({
+              threadId: dmThread.id,
+              dmAesKey: unwrapped,
+              myDeviceKey: deviceKey,
+              peerUserId: peerId,
+              peerPublicKey,
+            });
+            void loadIdentityAndThreads(true);
+          }
+        } else if (isPeerKeyValid) {
+          // I switched devices while peer still has the old DM key
+          if (!active) return;
+          setActiveThreadId(dmThread.id);
+          setActiveAesKey(null);
+          setMessages([]);
+          const peerName = memberMap.get(peerId) || 'your teammate';
+          setLockMessage(
+            `Syncing encrypted DM key with ${peerName}. As soon as they open this chat, your new device will unlock automatically.`
+          );
+        } else {
+          // Both users wiped/switched devices before syncing: mint a fresh DM key seamlessly
+          const reset = await createOrResetDmThreadKeys({
+            workspaceId: activeWorkspace.id,
+            existingThreadId: dmThread.id,
+            myUserId: user.id,
+            myDeviceKey: deviceKey,
+            peerUserId: peerId,
+            peerPublicKey,
+          });
+          if (!active) return;
+          setActiveThreadId(reset.threadId);
+          setActiveAesKey(reset.aesKey);
+          setLockMessage(null);
+          void loadIdentityAndThreads(true);
+        }
+      } catch (err) {
+        if (active) {
+          setError(err instanceof Error ? err.message : 'Could not unlock encrypted chat.');
+        }
+      } finally {
+        resolvingRef.current = false;
+      }
+    };
+
+    resolveThreadKey();
+    return () => {
+      active = false;
+    };
+  }, [
+    user?.id,
+    activeWorkspace?.id,
+    activeRole,
+    deviceKey,
+    threads,
+    userChatKeys,
+    target,
+    memberMap,
+    loadIdentityAndThreads,
+  ]);
+
+  const loadMessages = useCallback(
+    async (silent = false) => {
+      if (!activeThreadId || !activeAesKey) {
+        setMessages([]);
+        return;
+      }
+
+      if (!silent) setLoadingMessages(true);
+      try {
+        const decrypted = await fetchAndDecryptThreadMessages(activeThreadId, activeAesKey);
+        setMessages(decrypted);
+      } catch (err) {
+        if (!silent) {
+          setError(err instanceof Error ? err.message : 'Could not load messages.');
+        }
+      } finally {
+        if (!silent) setLoadingMessages(false);
+      }
+    },
+    [activeThreadId, activeAesKey]
+  );
+
+  useEffect(() => {
+    loadMessages();
+  }, [loadMessages]);
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages.length]);
+
+  useWorkspaceLiveSync({
+    workspaceId: activeWorkspace?.id,
+    tables: ['chat_messages', 'chat_thread_keys', 'user_chat_keys'],
+    onSync: () => {
+      void loadIdentityAndThreads(true);
+      void loadMessages(true);
+    },
+    debounceMs: 200,
+  });
+
+  // Compute members awaiting Group Chat key approval (visible to Workspace Owner)
+  const pendingGroupApprovals = useMemo(() => {
+    if (target.kind !== 'group' || activeRole !== 'owner' || !activeAesKey) return [];
+    const groupThread = threads.find((t) => t.type === 'group');
+    if (!groupThread) return [];
+
+    const pending: Array<{ userId: string; name: string; publicKey: UserChatKey }> = [];
+    for (const member of otherMembers) {
+      const peerPub = userChatKeys.get(member.user_id);
+      if (!peerPub) continue;
+
+      const keyRow = groupThread.keys.find((k) => k.user_id === member.user_id);
+      const needsApproval =
+        !keyRow ||
+        keyRow.status === 'pending_owner_approval' ||
+        keyRow.wrapped_for_device_key_id !== peerPub.device_key_id;
+
+      if (needsApproval) {
+        pending.push({
+          userId: member.user_id,
+          name: member.profile?.full_name || 'Member',
+          publicKey: peerPub,
+        });
+      }
+    }
+    return pending;
+  }, [target.kind, activeRole, activeAesKey, threads, otherMembers, userChatKeys]);
+
+  const handleApproveMember = async (memberUserId: string, publicKey: UserChatKey) => {
+    if (!activeThreadId || !activeAesKey || !deviceKey) return;
+    setApprovingUserId(memberUserId);
+    setError(null);
+    try {
+      await approveGroupChatMember({
+        threadId: activeThreadId,
+        groupAesKey: activeAesKey,
+        ownerDeviceKey: deviceKey,
+        memberUserId,
+        memberPublicKey: publicKey,
+      });
+      await loadIdentityAndThreads(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not approve member.');
+    } finally {
+      setApprovingUserId(null);
+    }
+  };
+
+  const handleApproveAll = async () => {
+    if (!activeThreadId || !activeAesKey || !deviceKey || pendingGroupApprovals.length === 0) {
+      return;
+    }
+    setApprovingAll(true);
+    setError(null);
+    try {
+      for (const item of pendingGroupApprovals) {
+        await approveGroupChatMember({
+          threadId: activeThreadId,
+          groupAesKey: activeAesKey,
+          ownerDeviceKey: deviceKey,
+          memberUserId: item.userId,
+          memberPublicKey: item.publicKey,
+        });
+      }
+      await loadIdentityAndThreads(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not approve members.');
+    } finally {
+      setApprovingAll(false);
+    }
+  };
+
+  const recipientUserIds = useMemo(() => {
+    if (target.kind === 'dm') return [target.peerUserId];
+    return otherMembers.map((m) => m.user_id);
+  }, [target, otherMembers]);
+
+  const handleSendText = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!draftText.trim() || !activeWorkspace || !activeThreadId || !activeAesKey || !user?.id) {
+      return;
+    }
+
+    const textToSend = draftText.trim();
+    setDraftText('');
+    setSending(true);
+    setError(null);
+    try {
+      await sendEncryptedTextMessage({
+        workspaceId: activeWorkspace.id,
+        workspaceName: activeWorkspace.name,
+        threadId: activeThreadId,
+        threadType: target.kind,
+        senderId: user.id,
+        senderName: myDisplayName,
+        recipientUserIds,
+        aesKey: activeAesKey,
+        text: textToSend,
+      });
+      await loadMessages(true);
+    } catch (err) {
+      setDraftText(textToSend);
+      setError(err instanceof Error ? err.message : 'Could not send message.');
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handlePickAttachment = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !activeWorkspace || !activeThreadId || !activeAesKey || !user?.id) return;
+
+    const sizeError = validateFileSize(file);
+    if (sizeError) {
+      setError(sizeError);
+      return;
+    }
+
+    setUploadingAttachment(true);
+    setError(null);
+    try {
+      await sendEncryptedAttachmentMessage({
+        workspaceId: activeWorkspace.id,
+        workspaceName: activeWorkspace.name,
+        threadId: activeThreadId,
+        threadType: target.kind,
+        senderId: user.id,
+        senderName: myDisplayName,
+        recipientUserIds,
+        aesKey: activeAesKey,
+        file,
+      });
+      await loadMessages(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not send encrypted attachment.');
+    } finally {
+      setUploadingAttachment(false);
+    }
+  };
+
+  if (loadingWorkspaces) {
+    return (
+      <div className="flex justify-center py-16">
+        <Loader2 className="h-7 w-7 animate-spin text-accent-primary" />
+      </div>
+    );
+  }
+
+  if (!activeWorkspace) {
+    return (
+      <div className="mx-auto max-w-2xl rounded-2xl border border-dashed border-border-strong bg-bg-surface p-8 text-center space-y-4">
+        <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-accent-soft text-accent-soft-text">
+          <Building2 className="h-6 w-6" />
+        </div>
+        <h1 className="text-lg font-semibold text-text-primary">No workspace selected</h1>
+        <p className="text-xs text-text-muted">
+          Create or join a workspace to use End-to-End Encrypted team chat.
+        </p>
+        <div className="flex flex-col justify-center gap-2.5 sm:flex-row">
+          <Link
+            to="/workspaces/new"
+            className="inline-flex items-center justify-center gap-2 rounded-lg bg-accent-primary px-4 py-2 text-xs font-medium text-white"
+          >
+            <Plus className="h-4 w-4" />
+            Create Workspace
+          </Link>
+          <Link
+            to="/workspaces/join"
+            className="inline-flex items-center justify-center gap-2 rounded-lg border border-border-subtle bg-bg-canvas px-4 py-2 text-xs font-medium text-text-primary"
+          >
+            <KeyRound className="h-4 w-4" />
+            Join by Code
+          </Link>
+        </div>
+      </div>
+    );
+  }
+
+  const activeChatTitle =
+    target.kind === 'group'
+      ? `${activeWorkspace.name} Group Chat`
+      : memberMap.get(target.peerUserId) || 'Direct Message';
+
+  return (
+    <div className="mx-auto flex h-[calc(100vh-9.5rem)] max-w-6xl overflow-hidden rounded-2xl border border-border-subtle bg-bg-surface md:h-[calc(100vh-3.5rem)]">
+      {/* Left Thread List (Group Chat + 1-on-1 DMs) */}
+      <aside
+        className={`w-full shrink-0 flex-col border-r border-border-subtle bg-bg-canvas md:flex md:w-72 ${
+          mobileShowThread ? 'hidden' : 'flex'
+        }`}
+      >
+        <div className="border-b border-border-subtle px-4 py-3.5">
+          <div className="flex items-center justify-between">
+            <h1 className="text-sm font-semibold text-text-primary">Workspace Chat</h1>
+            <span className="inline-flex items-center gap-1 rounded-full bg-accent-soft px-2 py-0.5 text-[10px] font-medium text-accent-soft-text">
+              <Lock className="h-2.5 w-2.5" />
+              E2EE
+            </span>
+          </div>
+          <p className="mt-0.5 truncate text-xs text-text-muted">{activeWorkspace.name}</p>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-2.5 space-y-4">
+          {/* Workspace Group Chat */}
+          <div className="space-y-1">
+            <p className="px-2 text-[11px] font-semibold uppercase tracking-wider text-text-muted">
+              Group
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setTarget({ kind: 'group' });
+                setMobileShowThread(true);
+              }}
+              className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left transition-colors cursor-pointer ${
+                target.kind === 'group'
+                  ? 'bg-accent-soft text-accent-soft-text'
+                  : 'text-text-primary hover:bg-bg-subtle'
+              }`}
+            >
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-accent-primary text-white">
+                <Hash className="h-4 w-4" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-sm font-medium">{activeWorkspace.name}</p>
+                <p className="text-[11px] opacity-75">{members.length} members</p>
+              </div>
+            </button>
+          </div>
+
+          {/* Direct Messages */}
+          <div className="space-y-1">
+            <p className="px-2 text-[11px] font-semibold uppercase tracking-wider text-text-muted">
+              Direct Messages
+            </p>
+            {otherMembers.length === 0 ? (
+              <p className="px-2.5 py-2 text-xs text-text-muted">
+                Invite teammates to start 1-on-1 encrypted DMs.
+              </p>
+            ) : (
+              otherMembers.map((member) => {
+                const name = member.profile?.full_name || 'TaskSync Member';
+                const isSelected =
+                  target.kind === 'dm' && target.peerUserId === member.user_id;
+
+                return (
+                  <button
+                    key={member.user_id}
+                    type="button"
+                    onClick={() => {
+                      setTarget({ kind: 'dm', peerUserId: member.user_id });
+                      setMobileShowThread(true);
+                    }}
+                    className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left transition-colors cursor-pointer ${
+                      isSelected
+                        ? 'bg-accent-soft text-accent-soft-text'
+                        : 'text-text-primary hover:bg-bg-subtle'
+                    }`}
+                  >
+                    <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-bg-surface border border-border-subtle text-xs font-semibold text-accent-primary">
+                      {getInitials(name)}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-sm font-medium">{name}</p>
+                      <p className="text-[11px] capitalize opacity-70">{member.role}</p>
+                    </div>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </div>
+      </aside>
+
+      {/* Right Active Conversation Pane */}
+      <section
+        className={`min-w-0 flex-1 flex-col bg-bg-surface ${
+          mobileShowThread ? 'flex' : 'hidden md:flex'
+        }`}
+      >
+        {/* Chat Header */}
+        <header className="flex items-center justify-between gap-3 border-b border-border-subtle px-4 py-3">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => setMobileShowThread(false)}
+              aria-label="Back to conversations"
+              className="rounded-lg p-1.5 text-text-muted hover:bg-bg-subtle md:hidden cursor-pointer"
+            >
+              <ArrowLeft className="h-4 w-4" />
+            </button>
+            <div className="min-w-0">
+              <h2 className="truncate text-sm font-semibold text-text-primary">
+                {activeChatTitle}
+              </h2>
+              <p className="flex items-center gap-1 text-[11px] text-text-muted">
+                <Lock className="h-3 w-3 text-emerald-500" />
+                End-to-End Encrypted
+              </p>
+            </div>
+          </div>
+        </header>
+
+        {/* Owner Approval Banner for Group Chat */}
+        {pendingGroupApprovals.length > 0 && (
+          <div className="border-b border-border-subtle bg-accent-soft px-4 py-3 text-xs text-accent-soft-text space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-semibold">
+                <ShieldCheck className="h-4 w-4 shrink-0" />
+                <span>Approve Group Chat Access ({pendingGroupApprovals.length})</span>
+              </div>
+              {pendingGroupApprovals.length > 1 && (
+                <button
+                  type="button"
+                  onClick={handleApproveAll}
+                  disabled={approvingAll}
+                  className="inline-flex items-center gap-1 rounded-lg bg-accent-primary px-2.5 py-1 font-medium text-white hover:bg-accent-primary-hover disabled:opacity-60 cursor-pointer"
+                >
+                  {approvingAll && <Loader2 className="h-3 w-3 animate-spin" />}
+                  Approve All
+                </button>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {pendingGroupApprovals.map((item) => (
+                <div
+                  key={item.userId}
+                  className="flex items-center gap-2 rounded-lg bg-bg-surface px-2.5 py-1.5 text-text-primary border border-border-subtle"
+                >
+                  <span>{item.name}</span>
+                  <button
+                    type="button"
+                    onClick={() => handleApproveMember(item.userId, item.publicKey)}
+                    disabled={approvingUserId === item.userId || approvingAll}
+                    className="inline-flex items-center gap-1 rounded bg-accent-primary px-2 py-0.5 text-[11px] font-medium text-white hover:bg-accent-primary-hover disabled:opacity-60 cursor-pointer"
+                  >
+                    {approvingUserId === item.userId ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Check className="h-3 w-3" />
+                    )}
+                    Approve
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {error && (
+          <div
+            role="alert"
+            className="mx-4 mt-3 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2 text-xs text-red-700 dark:border-red-500/30 dark:bg-red-950/40 dark:text-red-300"
+          >
+            {error}
+          </div>
+        )}
+
+        {/* Messages Area */}
+        <div className="flex-1 overflow-y-auto p-4 space-y-3">
+          {loadingChatState || loadingMessages ? (
+            <div className="flex h-full items-center justify-center">
+              <Loader2 className="h-6 w-6 animate-spin text-accent-primary" />
+            </div>
+          ) : lockMessage ? (
+            <div className="flex h-full items-center justify-center">
+              <div className="max-w-sm rounded-2xl border border-dashed border-border-strong bg-bg-canvas p-6 text-center space-y-2.5">
+                <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-full bg-accent-soft text-accent-soft-text">
+                  <Lock className="h-5 w-5" />
+                </div>
+                <p className="text-sm font-medium text-text-primary">{lockMessage}</p>
+              </div>
+            </div>
+          ) : messages.length === 0 ? (
+            <div className="flex h-full items-center justify-center text-center">
+              <div className="max-w-xs space-y-1.5">
+                <p className="text-sm font-medium text-text-primary">No messages yet</p>
+                <p className="text-xs text-text-muted">
+                  Messages and attachments sent here are end-to-end encrypted in your browser.
+                </p>
+              </div>
+            </div>
+          ) : (
+            messages.map((msg) => {
+              const isOwn = msg.sender_id === user?.id;
+              const senderName = memberMap.get(msg.sender_id) || 'Teammate';
+
+              return (
+                <div
+                  key={msg.id}
+                  className={`flex flex-col ${isOwn ? 'items-end' : 'items-start'}`}
+                >
+                  {!isOwn && target.kind === 'group' && (
+                    <span className="mb-1 px-1 text-[11px] font-medium text-text-muted">
+                      {senderName}
+                    </span>
+                  )}
+
+                  <div
+                    className={`max-w-[82%] rounded-2xl px-3.5 py-2.5 text-sm sm:max-w-[70%] ${
+                      isOwn
+                        ? 'bg-accent-primary text-white rounded-br-sm'
+                        : 'bg-bg-canvas text-text-primary border border-border-subtle rounded-bl-sm'
+                    }`}
+                  >
+                    {msg.decryptionFailed ? (
+                      <p className="text-xs italic opacity-75">{msg.text}</p>
+                    ) : msg.message_type === 'text' ? (
+                      <p className="whitespace-pre-wrap break-words">{msg.text}</p>
+                    ) : msg.attachment_path && activeAesKey ? (
+                      <EncryptedAttachment
+                        aesKey={activeAesKey}
+                        messageType={msg.message_type}
+                        attachmentPath={msg.attachment_path}
+                        iv={msg.attachment_iv}
+                        meta={msg.attachment_meta}
+                        isOwnMessage={isOwn}
+                      />
+                    ) : null}
+                  </div>
+
+                  <span className="mt-1 px-1 text-[10px] text-text-muted">
+                    {new Date(msg.created_at).toLocaleTimeString([], {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })}
+                  </span>
+                </div>
+              );
+            })
+          )}
+          <div ref={messagesEndRef} />
+        </div>
+
+        {/* Message Composer */}
+        <form
+          onSubmit={handleSendText}
+          className="flex items-center gap-2 border-t border-border-subtle bg-bg-canvas px-3 py-2.5"
+        >
+          <label
+            className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-border-subtle bg-bg-surface text-text-secondary transition-colors ${
+              !activeAesKey || uploadingAttachment
+                ? 'cursor-not-allowed opacity-50'
+                : 'hover:bg-bg-subtle hover:text-text-primary cursor-pointer'
+            }`}
+            title="Attach encrypted image or file (max 10 MB)"
+          >
+            {uploadingAttachment ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <Paperclip className="h-4 w-4" />
+            )}
+            <input
+              type="file"
+              disabled={!activeAesKey || uploadingAttachment}
+              onChange={handlePickAttachment}
+              className="hidden"
+            />
+          </label>
+
+          <input
+            type="text"
+            disabled={!activeAesKey || sending}
+            value={draftText}
+            onChange={(e) => setDraftText(e.target.value)}
+            placeholder={
+              activeAesKey ? 'Write an encrypted message...' : 'Chat locked until key syncs...'
+            }
+            className="flex-1 rounded-lg border border-border-subtle bg-bg-surface px-3.5 py-2 text-sm text-text-primary placeholder:text-text-muted focus:border-accent-primary focus:outline-none disabled:opacity-60"
+          />
+
+          <button
+            type="submit"
+            disabled={!activeAesKey || sending || !draftText.trim()}
+            aria-label="Send message"
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-accent-primary text-white hover:bg-accent-primary-hover disabled:opacity-50 transition-colors cursor-pointer"
+          >
+            {sending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
+          </button>
+        </form>
+      </section>
+    </div>
+  );
+}

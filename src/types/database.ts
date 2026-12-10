@@ -79,3 +79,43 @@ export interface PushSubscriptionRecord {
   token_or_subscription: Record<string, unknown>;
   created_at: string;
 }
+
+export type ChatThreadType = 'group' | 'dm';
+export type ChatThreadKeyStatus = 'active' | 'pending_owner_approval';
+export type ChatMessageType = 'text' | 'image' | 'file';
+
+export interface UserChatKey {
+  user_id: string;
+  public_key_jwk: JsonWebKey;
+  device_key_id: string;
+  updated_at: string;
+}
+
+export interface ChatThread {
+  id: string;
+  workspace_id: string;
+  type: ChatThreadType;
+  created_at: string;
+}
+
+export interface ChatThreadKey {
+  thread_id: string;
+  user_id: string;
+  encrypted_aes_key: string;
+  wrapped_for_device_key_id: string;
+  status: ChatThreadKeyStatus;
+  updated_at: string;
+}
+
+export interface ChatMessage {
+  id: string;
+  thread_id: string;
+  workspace_id: string;
+  sender_id: string;
+  ciphertext: string;
+  iv: string;
+  message_type: ChatMessageType;
+  attachment_path: string | null;
+  attachment_meta_encrypted: string | null;
+  created_at: string;
+}

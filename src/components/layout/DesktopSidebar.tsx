@@ -7,6 +7,8 @@ import {
   FolderOpen,
   KeyRound,
   Layers,
+  Lock,
+  MessageSquare,
   Plus,
   Settings,
   UserPlus,
@@ -208,6 +210,12 @@ export function DesktopSidebar({
           <NavLink to="/documents" className={({ isActive }) => navLinkClass(isActive)}>
             <FolderOpen className="h-4 w-4 shrink-0" />
             <span>Documents</span>
+          </NavLink>
+
+          <NavLink to="/chat" className={({ isActive }) => navLinkClass(isActive)}>
+            <MessageSquare className="h-4 w-4 shrink-0" />
+            <span className="flex-1">Chat</span>
+            <Lock className="h-3 w-3 shrink-0 opacity-70" aria-label="End-to-End Encrypted" />
           </NavLink>
         </div>
       </nav>
