@@ -13,7 +13,7 @@ create table if not exists public.chat_message_deletions (
 create index if not exists idx_chat_message_deletions_user
   on public.chat_message_deletions (user_id);
 
-grant select, insert, delete on table public.chat_message_deletions to authenticated;
+grant select, insert, update, delete on table public.chat_message_deletions to authenticated;
 grant all on table public.chat_message_deletions to service_role;
 
 alter table public.chat_message_deletions enable row level security;

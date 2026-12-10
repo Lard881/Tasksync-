@@ -48,7 +48,10 @@ export function ForwardMessageModal({
   const [forwarding, setForwarding] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const groupThread = useMemo(() => threads.find((t) => t.type === 'group') ?? null, [threads]);
+  const groupThread = useMemo(
+    () => threads.find((t) => t.type === 'group' && t.workspace_id === workspaceId) ?? null,
+    [threads, workspaceId]
+  );
 
   const isGroupUnlocked = useMemo(() => {
     if (!groupThread) return false;

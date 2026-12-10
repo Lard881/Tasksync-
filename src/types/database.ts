@@ -93,7 +93,7 @@ export interface UserChatKey {
 
 export interface ChatThread {
   id: string;
-  workspace_id: string;
+  workspace_id: string | null;
   type: ChatThreadType;
   created_at: string;
 }
@@ -110,7 +110,7 @@ export interface ChatThreadKey {
 export interface ChatMessage {
   id: string;
   thread_id: string;
-  workspace_id: string;
+  workspace_id: string | null;
   sender_id: string;
   ciphertext: string;
   iv: string;

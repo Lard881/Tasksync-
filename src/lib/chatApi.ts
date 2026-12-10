@@ -116,7 +116,7 @@ export async function fetchWorkspaceThreads(
   const { data, error } = await supabase
     .from('chat_threads')
     .select('*, chat_thread_keys ( thread_id, user_id, encrypted_aes_key, wrapped_for_device_key_id, status, updated_at )')
-    .eq('workspace_id', workspaceId)
+    .or(`workspace_id.eq.${workspaceId},type.eq.dm`)
     .order('created_at', { ascending: true });
 
   if (error) {
@@ -271,7 +271,7 @@ export async function createOrResetDmThreadKeys(params: {
   if (!threadId) {
     const { data: createdThread, error: threadError } = await supabase
       .from('chat_threads')
-      .insert({ workspace_id: params.workspaceId, type: 'dm' })
+      .insert({ workspace_id: null, type: 'dm' })
       .select()
       .single();
 
@@ -465,7 +465,7 @@ export async function sendEncryptedTextMessage(params: {
 
   const { error } = await supabase.from('chat_messages').insert({
     thread_id: params.threadId,
-    workspace_id: params.workspaceId,
+    workspace_id: params.threadType === 'group' ? params.workspaceId : null,
     sender_id: params.senderId,
     ciphertext,
     iv,
@@ -500,7 +500,10 @@ export async function sendEncryptedAttachmentMessage(params: {
     params.category,
     params.forwarded
   );
-  const storagePath = `${params.workspaceId}/chat/${params.threadId}/${window.crypto.randomUUID()}.enc`;
+  const storagePath =
+    params.threadType === 'dm'
+      ? `dm/${params.threadId}/${window.crypto.randomUUID()}.enc`
+      : `${params.workspaceId}/chat/${params.threadId}/${window.crypto.randomUUID()}.enc`;
 
   const { error: uploadError } = await supabase.storage
     .from(STORAGE_BUCKET)
@@ -515,7 +518,7 @@ export async function sendEncryptedAttachmentMessage(params: {
 
   const { error: insertError } = await supabase.from('chat_messages').insert({
     thread_id: params.threadId,
-    workspace_id: params.workspaceId,
+    workspace_id: params.threadType === 'group' ? params.workspaceId : null,
     sender_id: params.senderId,
     ciphertext: '',
     iv: encrypted.iv,
@@ -545,7 +548,7 @@ export async function deleteMessagesForMe(
 
   const { error } = await supabase
     .from('chat_message_deletions')
-    .upsert(rows, { onConflict: 'message_id,user_id' });
+    .upsert(rows, { onConflict: 'message_id,user_id', ignoreDuplicates: true });
 
   if (error) {
     throw new Error(error.message);

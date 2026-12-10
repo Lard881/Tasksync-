@@ -176,7 +176,9 @@ export function ChatPage() {
 
       try {
         if (target.kind === 'group') {
-          const groupThread = threads.find((t) => t.type === 'group') ?? null;
+          const groupThread =
+            threads.find((t) => t.type === 'group' && t.workspace_id === activeWorkspace.id) ??
+            null;
 
           if (!groupThread) {
             if (activeRole === 'owner') {
@@ -457,7 +459,9 @@ export function ChatPage() {
   // Compute members awaiting Group Chat key approval (visible to Workspace Owner)
   const pendingGroupApprovals = useMemo(() => {
     if (target.kind !== 'group' || activeRole !== 'owner' || !activeAesKey) return [];
-    const groupThread = threads.find((t) => t.type === 'group');
+    const groupThread = threads.find(
+      (t) => t.type === 'group' && t.workspace_id === activeWorkspace?.id
+    );
     if (!groupThread) return [];
 
     const pending: Array<{ userId: string; name: string; publicKey: UserChatKey }> = [];
