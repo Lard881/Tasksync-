@@ -1,4 +1,5 @@
 import {
+  decryptFileBlob,
   decryptText,
   encryptFileBlob,
   encryptText,
@@ -25,17 +26,67 @@ export interface ChatThreadWithKeys extends ChatThread {
   keys: ChatThreadKey[];
 }
 
+export interface ReplyToInfo {
+  id: string;
+  senderName: string;
+  preview: string;
+}
+
 export interface DecryptedChatMessage {
   id: string;
   thread_id: string;
   sender_id: string;
   message_type: ChatMessageType;
   text: string;
+  replyTo?: ReplyToInfo;
+  forwarded?: boolean;
   attachment_path: string | null;
   attachment_iv: string;
   attachment_meta: EncryptedAttachmentMeta | null;
   created_at: string;
   decryptionFailed?: boolean;
+}
+
+function encodeTextPayload(
+  text: string,
+  options?: { replyTo?: ReplyToInfo; forwarded?: boolean }
+): string {
+  if (!options?.replyTo && !options?.forwarded) {
+    return text;
+  }
+  return JSON.stringify({
+    __ts_msg: 1,
+    text,
+    replyTo: options.replyTo,
+    forwarded: options.forwarded || undefined,
+  });
+}
+
+function decodeTextPayload(raw: string): {
+  text: string;
+  replyTo?: ReplyToInfo;
+  forwarded?: boolean;
+} {
+  if (raw.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw) as {
+        __ts_msg?: number;
+        text?: string;
+        replyTo?: ReplyToInfo;
+        forwarded?: boolean;
+      };
+      if (parsed && parsed.__ts_msg === 1) {
+        return {
+          text: String(parsed.text ?? ''),
+          replyTo: parsed.replyTo,
+          forwarded: Boolean(parsed.forwarded),
+        };
+      }
+    } catch {
+      // Plain text that happened to start with '{'
+    }
+  }
+  return { text: raw };
 }
 
 export async function fetchWorkspaceUserChatKeys(
@@ -112,7 +163,6 @@ export async function initializeGroupThreadAsOwner(params: {
     status: 'active';
   }> = [];
 
-  // Always wrap for owner
   const ownerWrapped = await wrapThreadKeyForPeer({
     threadAesKey: aesKey,
     senderPrivateKey: params.ownerDeviceKey.privateKey,
@@ -127,7 +177,6 @@ export async function initializeGroupThreadAsOwner(params: {
     status: 'active',
   });
 
-  // Also wrap for any workspace members who already have a published public key
   for (const [memberUserId, peerKey] of params.memberKeys.entries()) {
     if (memberUserId === params.ownerId) continue;
     const wrapped = await wrapThreadKeyForPeer({
@@ -321,24 +370,40 @@ export async function unwrapMyThreadKey(
 
 export async function fetchAndDecryptThreadMessages(
   threadId: string,
-  aesKey: CryptoKey
+  aesKey: CryptoKey,
+  currentUserId?: string
 ): Promise<DecryptedChatMessage[]> {
-  const { data, error } = await supabase
-    .from('chat_messages')
-    .select('*')
-    .eq('thread_id', threadId)
-    .order('created_at', { ascending: true });
+  const [{ data, error }, hiddenResult] = await Promise.all([
+    supabase
+      .from('chat_messages')
+      .select('*')
+      .eq('thread_id', threadId)
+      .order('created_at', { ascending: true }),
+    currentUserId
+      ? supabase
+          .from('chat_message_deletions')
+          .select('message_id')
+          .eq('user_id', currentUserId)
+      : Promise.resolve({ data: [], error: null }),
+  ]);
 
   if (error) {
     throw new Error(error.message);
   }
 
-  const rows = (data ?? []) as ChatMessage[];
+  const hiddenIds = new Set<string>(
+    ((hiddenResult.data ?? []) as Array<{ message_id: string }>).map((r) => r.message_id)
+  );
+
+  const rows = ((data ?? []) as ChatMessage[]).filter((row) => !hiddenIds.has(row.id));
+
   return Promise.all(
     rows.map(async (row) => {
       try {
-        const text =
+        const rawText =
           row.message_type === 'text' ? await decryptText(aesKey, row.ciphertext, row.iv) : '';
+        const decoded = decodeTextPayload(rawText);
+
         let attachmentMeta: EncryptedAttachmentMeta | null = null;
         if (row.attachment_meta_encrypted) {
           const parsedMeta = JSON.parse(row.attachment_meta_encrypted) as {
@@ -353,7 +418,9 @@ export async function fetchAndDecryptThreadMessages(
           thread_id: row.thread_id,
           sender_id: row.sender_id,
           message_type: row.message_type,
-          text,
+          text: decoded.text,
+          replyTo: decoded.replyTo,
+          forwarded: decoded.forwarded || attachmentMeta?.forwarded,
           attachment_path: row.attachment_path,
           attachment_iv: row.iv,
           attachment_meta: attachmentMeta,
@@ -387,8 +454,14 @@ export async function sendEncryptedTextMessage(params: {
   recipientUserIds: string[];
   aesKey: CryptoKey;
   text: string;
+  replyTo?: ReplyToInfo;
+  forwarded?: boolean;
 }): Promise<void> {
-  const { ciphertext, iv } = await encryptText(params.aesKey, params.text.trim());
+  const encoded = encodeTextPayload(params.text.trim(), {
+    replyTo: params.replyTo,
+    forwarded: params.forwarded,
+  });
+  const { ciphertext, iv } = await encryptText(params.aesKey, encoded);
 
   const { error } = await supabase.from('chat_messages').insert({
     thread_id: params.threadId,
@@ -419,9 +492,14 @@ export async function sendEncryptedAttachmentMessage(params: {
   aesKey: CryptoKey;
   file: File;
   category?: AttachmentCategory;
-  caption?: string;
+  forwarded?: boolean;
 }): Promise<void> {
-  const encrypted = await encryptFileBlob(params.aesKey, params.file, params.category);
+  const encrypted = await encryptFileBlob(
+    params.aesKey,
+    params.file,
+    params.category,
+    params.forwarded
+  );
   const storagePath = `${params.workspaceId}/chat/${params.threadId}/${window.crypto.randomUUID()}.enc`;
 
   const { error: uploadError } = await supabase.storage
@@ -435,24 +513,6 @@ export async function sendEncryptedAttachmentMessage(params: {
     throw new Error(uploadError.message);
   }
 
-  // Encrypt caption using a dedicated text IV if provided, or empty string
-  // Note: for file messages, row.iv stores the file's decryption IV, and caption is encrypted inside ciphertext
-  // Wait: if row.iv is used for file decryption, let's encrypt the caption with the SAME aesKey & a separate helper or store caption only when text, OR store `{ fileIv, captionIv, captionCiphertext }`?
-  // Let's keep row.iv as the file's IV when attachment_path is present, and encrypt caption if needed or store caption inside attachment_meta_encrypted!
-  // Better yet: store caption inside `ciphertext` encrypted with `iv` for text, and for attachments store `attachment_meta_encrypted` with `{ name, mimeType, size, caption }`!
-  const captionText = params.caption?.trim() || '';
-  const { ciphertext } = await encryptText(params.aesKey, captionText);
-
-  const metaWithCaption = JSON.parse(encrypted.attachmentMetaEncrypted) as {
-    ciphertext: string;
-    iv: string;
-  };
-  // Re-encrypt meta + caption cleanly? Wait: keeping attachmentMetaEncrypted untouched and storing fileIv in `iv` means `ciphertext` can be decryptText(aesKey, ciphertext, iv) ONLY if `iv` matches ciphertext!
-  // Let's encrypt `captionText` using `encryptText` AND store `{ textIv, textCiphertext }` or simply put `captionText` inside `attachment_meta_encrypted` so `row.iv` is 100% the file IV!
-  // Let's check: if `row.ciphertext` is always decrypted with `row.iv`, then when `message_type !== 'text'`, we decrypt `attachment_meta_encrypted` and download the file using `row.iv`!
-  // So setting `ciphertext: metaWithCaption.ciphertext` and `iv: encrypted.iv` (file IV) means we just need `caption`? Let's put `caption` inside `attachment_meta_encrypted`! Wait: `metaWithCaption` already encrypted `{ name, mimeType, size }`. Let's simply keep `ciphertext: ''` when `message_type !== 'text'` and skip `decryptText(ciphertext)` for attachment rows!
-  void ciphertext;
-
   const { error: insertError } = await supabase.from('chat_messages').insert({
     thread_id: params.threadId,
     workspace_id: params.workspaceId,
@@ -461,7 +521,7 @@ export async function sendEncryptedAttachmentMessage(params: {
     iv: encrypted.iv,
     message_type: encrypted.isImage ? 'image' : 'file',
     attachment_path: storagePath,
-    attachment_meta_encrypted: JSON.stringify(metaWithCaption),
+    attachment_meta_encrypted: encrypted.attachmentMetaEncrypted,
   });
 
   if (insertError) {
@@ -470,6 +530,135 @@ export async function sendEncryptedAttachmentMessage(params: {
   }
 
   dispatchChatPush(params);
+}
+
+export async function deleteMessagesForMe(
+  messageIds: string[],
+  userId: string
+): Promise<void> {
+  if (messageIds.length === 0) return;
+
+  const rows = messageIds.map((messageId) => ({
+    message_id: messageId,
+    user_id: userId,
+  }));
+
+  const { error } = await supabase
+    .from('chat_message_deletions')
+    .upsert(rows, { onConflict: 'message_id,user_id' });
+
+  if (error) {
+    throw new Error(error.message);
+  }
+}
+
+export async function deleteMessagesForEveryone(
+  messages: Array<{ id: string; attachment_path: string | null }>
+): Promise<void> {
+  if (messages.length === 0) return;
+
+  const attachmentPaths = messages
+    .map((m) => m.attachment_path)
+    .filter((p): p is string => Boolean(p));
+
+  if (attachmentPaths.length > 0) {
+    await supabase.storage.from(STORAGE_BUCKET).remove(attachmentPaths);
+  }
+
+  const { error } = await supabase
+    .from('chat_messages')
+    .delete()
+    .in(
+      'id',
+      messages.map((m) => m.id)
+    );
+
+  if (error) {
+    throw new Error(error.message);
+  }
+}
+
+export interface ForwardTargetThread {
+  threadId: string;
+  threadType: 'group' | 'dm';
+  aesKey: CryptoKey;
+  recipientUserIds: string[];
+}
+
+export async function forwardMessagesToThreads(params: {
+  workspaceId: string;
+  workspaceName: string;
+  senderId: string;
+  senderName: string;
+  sourceAesKey: CryptoKey;
+  messages: DecryptedChatMessage[];
+  targets: ForwardTargetThread[];
+}): Promise<void> {
+  // Decrypt each attachment once and reuse across all forward targets
+  const decryptedFileCache = new Map<string, File>();
+
+  for (const msg of params.messages) {
+    if (msg.decryptionFailed) continue;
+
+    if (msg.message_type !== 'text' && msg.attachment_path) {
+      const { data, error } = await supabase.storage
+        .from(STORAGE_BUCKET)
+        .download(msg.attachment_path);
+
+      if (error || !data) {
+        throw new Error(error?.message ?? 'Could not download attachment to forward.');
+      }
+
+      const buffer = await data.arrayBuffer();
+      const blob = await decryptFileBlob(
+        params.sourceAesKey,
+        buffer,
+        msg.attachment_iv,
+        msg.attachment_meta?.mimeType || 'application/octet-stream'
+      );
+      const file = new File([blob], msg.attachment_meta?.name || 'forwarded-file', {
+        type: msg.attachment_meta?.mimeType || 'application/octet-stream',
+      });
+      decryptedFileCache.set(msg.id, file);
+    }
+  }
+
+  for (const target of params.targets) {
+    for (const msg of params.messages) {
+      if (msg.decryptionFailed) continue;
+
+      if (msg.message_type === 'text') {
+        await sendEncryptedTextMessage({
+          workspaceId: params.workspaceId,
+          workspaceName: params.workspaceName,
+          threadId: target.threadId,
+          threadType: target.threadType,
+          senderId: params.senderId,
+          senderName: params.senderName,
+          recipientUserIds: target.recipientUserIds,
+          aesKey: target.aesKey,
+          text: msg.text,
+          forwarded: true,
+        });
+      } else {
+        const file = decryptedFileCache.get(msg.id);
+        if (!file) continue;
+        await sendEncryptedAttachmentMessage({
+          workspaceId: params.workspaceId,
+          workspaceName: params.workspaceName,
+          threadId: target.threadId,
+          threadType: target.threadType,
+          senderId: params.senderId,
+          senderName: params.senderName,
+          recipientUserIds: target.recipientUserIds,
+          aesKey: target.aesKey,
+          file,
+          category: msg.attachment_meta?.category,
+          forwarded: true,
+        });
+      }
+    }
+  }
 }
 
 function dispatchChatPush(params: {

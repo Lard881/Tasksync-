@@ -26,6 +26,7 @@ export interface EncryptedAttachmentMeta {
   mimeType: string;
   size: number;
   category?: AttachmentCategory;
+  forwarded?: boolean;
 }
 
 // ----------------------------------------------------------------------------
@@ -280,7 +281,8 @@ export async function decryptText(
 export async function encryptFileBlob(
   aesKey: CryptoKey,
   file: File,
-  category?: AttachmentCategory
+  category?: AttachmentCategory,
+  forwarded?: boolean
 ): Promise<{
   encryptedBlob: Blob;
   iv: string;
@@ -312,6 +314,7 @@ export async function encryptFileBlob(
     mimeType: preparedFile.type || 'application/octet-stream',
     size: preparedFile.size,
     category: category ?? (isImage ? 'image' : 'file'),
+    forwarded: forwarded || undefined,
   };
   const encryptedMeta = await encryptText(aesKey, JSON.stringify(meta));
 

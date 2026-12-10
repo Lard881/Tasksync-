@@ -12,17 +12,24 @@ import {
   ArrowLeft,
   Building2,
   Check,
+  CheckSquare,
+  Copy,
   File as FileIcon,
   FileText,
+  Forward,
   Hash,
   Image as ImageIcon,
   KeyRound,
   Loader2,
   Lock,
+  MoreVertical,
   Paperclip,
   Plus,
+  Reply,
   Send,
   ShieldCheck,
+  Trash2,
+  X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useWorkspace } from '../context/WorkspaceContext';
@@ -31,9 +38,12 @@ import { supabase } from '../lib/supabase';
 import {
   approveGroupChatMember,
   createOrResetDmThreadKeys,
+  deleteMessagesForEveryone,
+  deleteMessagesForMe,
   fetchAndDecryptThreadMessages,
   fetchWorkspaceThreads,
   fetchWorkspaceUserChatKeys,
+  forwardMessagesToThreads,
   initializeGroupThreadAsOwner,
   requestGroupChatApproval,
   rewrapDmKeyForPeer,
@@ -42,6 +52,8 @@ import {
   unwrapMyThreadKey,
   type ChatThreadWithKeys,
   type DecryptedChatMessage,
+  type ForwardTargetThread,
+  type ReplyToInfo,
 } from '../lib/chatApi';
 import {
   ensurePublishedChatIdentity,
@@ -51,6 +63,8 @@ import {
 import { validateFileSize } from '../lib/documentsApi';
 import { getInitials } from '../components/tasks/TaskBadges';
 import { EncryptedAttachment } from '../components/chat/EncryptedAttachment';
+import { DeleteMessageModal } from '../components/chat/DeleteMessageModal';
+import { ForwardMessageModal } from '../components/chat/ForwardMessageModal';
 import type { UserChatKey } from '../types/database';
 
 type SelectedChatTarget =
@@ -81,6 +95,14 @@ export function ChatPage() {
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
   const [approvingUserId, setApprovingUserId] = useState<string | null>(null);
   const [approvingAll, setApprovingAll] = useState(false);
+  const [replyingTo, setReplyingTo] = useState<ReplyToInfo | null>(null);
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedMsgIds, setSelectedMsgIds] = useState<string[]>([]);
+  const [openMenuMsgId, setOpenMenuMsgId] = useState<string | null>(null);
+  const [copiedNotice, setCopiedNotice] = useState(false);
+  const [deleteTargets, setDeleteTargets] = useState<DecryptedChatMessage[] | null>(null);
+  const [deletingMsgs, setDeletingMsgs] = useState(false);
+  const [forwardTargets, setForwardTargets] = useState<DecryptedChatMessage[] | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
@@ -353,7 +375,11 @@ export function ChatPage() {
 
       if (!silent) setLoadingMessages(true);
       try {
-        const decrypted = await fetchAndDecryptThreadMessages(activeThreadId, activeAesKey);
+        const decrypted = await fetchAndDecryptThreadMessages(
+          activeThreadId,
+          activeAesKey,
+          user?.id
+        );
         setMessages(decrypted);
       } catch (err) {
         if (!silent) {
@@ -363,7 +389,7 @@ export function ChatPage() {
         if (!silent) setLoadingMessages(false);
       }
     },
-    [activeThreadId, activeAesKey]
+    [activeThreadId, activeAesKey, user?.id]
   );
 
   useEffect(() => {
@@ -510,6 +536,110 @@ export function ChatPage() {
     return recipientUserIds.filter((id) => !activeInChat.has(id));
   }, [recipientUserIds]);
 
+  // Clear reply & selection when switching conversations
+  useEffect(() => {
+    setReplyingTo(null);
+    setSelectionMode(false);
+    setSelectedMsgIds([]);
+    setOpenMenuMsgId(null);
+  }, [activeThreadId]);
+
+  const selectedMessages = useMemo(
+    () => messages.filter((m) => selectedMsgIds.includes(m.id)),
+    [messages, selectedMsgIds]
+  );
+
+  const toggleSelectMsg = (msgId: string) => {
+    setSelectedMsgIds((prev) =>
+      prev.includes(msgId) ? prev.filter((id) => id !== msgId) : [...prev, msgId]
+    );
+  };
+
+  const exitSelectionMode = () => {
+    setSelectionMode(false);
+    setSelectedMsgIds([]);
+  };
+
+  const handleCopyMessages = async (items: DecryptedChatMessage[]) => {
+    const textLines = items
+      .filter((m) => m.message_type === 'text' && !m.decryptionFailed && m.text)
+      .map((m) => m.text);
+    if (textLines.length === 0) return;
+
+    try {
+      await navigator.clipboard.writeText(textLines.join('\n'));
+      setCopiedNotice(true);
+      setTimeout(() => setCopiedNotice(false), 1800);
+      setOpenMenuMsgId(null);
+      exitSelectionMode();
+    } catch {
+      setError('Clipboard copy was blocked by your browser.');
+    }
+  };
+
+  const startReplyTo = (msg: DecryptedChatMessage) => {
+    const senderName =
+      msg.sender_id === user?.id ? 'You' : memberMap.get(msg.sender_id) || 'Teammate';
+    const preview =
+      msg.message_type === 'text'
+        ? msg.text
+        : msg.attachment_meta?.name || (msg.message_type === 'image' ? 'Image' : 'Attachment');
+    setReplyingTo({ id: msg.id, senderName, preview: preview.slice(0, 120) });
+    setOpenMenuMsgId(null);
+  };
+
+  const handleConfirmDeleteForMe = async () => {
+    if (!deleteTargets || !user?.id) return;
+    setDeletingMsgs(true);
+    setError(null);
+    try {
+      await deleteMessagesForMe(
+        deleteTargets.map((m) => m.id),
+        user.id
+      );
+      setDeleteTargets(null);
+      exitSelectionMode();
+      await loadMessages(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not delete messages.');
+    } finally {
+      setDeletingMsgs(false);
+    }
+  };
+
+  const handleConfirmDeleteForEveryone = async () => {
+    if (!deleteTargets) return;
+    setDeletingMsgs(true);
+    setError(null);
+    try {
+      await deleteMessagesForEveryone(
+        deleteTargets.map((m) => ({ id: m.id, attachment_path: m.attachment_path }))
+      );
+      setDeleteTargets(null);
+      exitSelectionMode();
+      await loadMessages(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not delete messages for everyone.');
+    } finally {
+      setDeletingMsgs(false);
+    }
+  };
+
+  const handleForwardExecute = async (targets: ForwardTargetThread[]) => {
+    if (!activeWorkspace || !user?.id || !activeAesKey || !forwardTargets) return;
+    await forwardMessagesToThreads({
+      workspaceId: activeWorkspace.id,
+      workspaceName: activeWorkspace.name,
+      senderId: user.id,
+      senderName: myDisplayName,
+      sourceAesKey: activeAesKey,
+      messages: forwardTargets,
+      targets,
+    });
+    setForwardTargets(null);
+    exitSelectionMode();
+  };
+
   const handleSendText = async (e: FormEvent) => {
     e.preventDefault();
     if (!draftText.trim() || !activeWorkspace || !activeThreadId || !activeAesKey || !user?.id) {
@@ -517,7 +647,9 @@ export function ChatPage() {
     }
 
     const textToSend = draftText.trim();
+    const replyPayload = replyingTo ?? undefined;
     setDraftText('');
+    setReplyingTo(null);
     setSending(true);
     setError(null);
     try {
@@ -531,10 +663,12 @@ export function ChatPage() {
         recipientUserIds: getOfflineRecipientIds(),
         aesKey: activeAesKey,
         text: textToSend,
+        replyTo: replyPayload,
       });
       await loadMessages(true);
     } catch (err) {
       setDraftText(textToSend);
+      setReplyingTo(replyPayload ?? null);
       setError(err instanceof Error ? err.message : 'Could not send message.');
     } finally {
       setSending(false);
@@ -719,28 +853,95 @@ export function ChatPage() {
           mobileShowThread ? 'flex' : 'hidden md:flex'
         }`}
       >
-        {/* Chat Header */}
-        <header className="flex items-center justify-between gap-3 border-b border-border-subtle px-4 py-3">
-          <div className="flex min-w-0 items-center gap-2.5">
-            <button
-              type="button"
-              onClick={() => setMobileShowThread(false)}
-              aria-label="Back to conversations"
-              className="rounded-lg p-1.5 text-text-muted hover:bg-bg-subtle md:hidden cursor-pointer"
-            >
-              <ArrowLeft className="h-4 w-4" />
-            </button>
-            <div className="min-w-0">
-              <h2 className="truncate text-sm font-semibold text-text-primary">
-                {activeChatTitle}
-              </h2>
-              <p className="flex items-center gap-1 text-[11px] text-text-muted">
-                <Lock className="h-3 w-3 text-emerald-500" />
-                End-to-End Encrypted
-              </p>
+        {/* Chat Header (or Selection Mode Bar) */}
+        {selectionMode ? (
+          <header className="flex items-center justify-between gap-2 border-b border-border-subtle bg-accent-soft px-4 py-3 text-xs text-accent-soft-text">
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                onClick={exitSelectionMode}
+                aria-label="Exit selection mode"
+                className="rounded-lg p-1 hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+              <span className="font-semibold">{selectedMsgIds.length} selected</span>
             </div>
-          </div>
-        </header>
+
+            <div className="flex items-center gap-1.5">
+              {selectedMessages.some(
+                (m) => m.message_type === 'text' && !m.decryptionFailed && m.text
+              ) && (
+                <button
+                  type="button"
+                  onClick={() => handleCopyMessages(selectedMessages)}
+                  className="inline-flex items-center gap-1 rounded-lg bg-bg-surface px-2.5 py-1.5 font-medium text-text-primary hover:bg-bg-subtle cursor-pointer"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                  Copy
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={selectedMessages.length === 0}
+                onClick={() => setForwardTargets(selectedMessages)}
+                className="inline-flex items-center gap-1 rounded-lg bg-bg-surface px-2.5 py-1.5 font-medium text-text-primary hover:bg-bg-subtle disabled:opacity-50 cursor-pointer"
+              >
+                <Forward className="h-3.5 w-3.5" />
+                Forward
+              </button>
+              <button
+                type="button"
+                disabled={selectedMessages.length === 0}
+                onClick={() => setDeleteTargets(selectedMessages)}
+                className="inline-flex items-center gap-1 rounded-lg bg-red-600 px-2.5 py-1.5 font-medium text-white hover:bg-red-700 disabled:opacity-50 cursor-pointer"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Delete
+              </button>
+            </div>
+          </header>
+        ) : (
+          <header className="flex items-center justify-between gap-3 border-b border-border-subtle px-4 py-3">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => setMobileShowThread(false)}
+                aria-label="Back to conversations"
+                className="rounded-lg p-1.5 text-text-muted hover:bg-bg-subtle md:hidden cursor-pointer"
+              >
+                <ArrowLeft className="h-4 w-4" />
+              </button>
+              <div className="min-w-0">
+                <h2 className="truncate text-sm font-semibold text-text-primary">
+                  {activeChatTitle}
+                </h2>
+                <p className="flex items-center gap-1 text-[11px] text-text-muted">
+                  <Lock className="h-3 w-3 text-emerald-500" />
+                  End-to-End Encrypted
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              {copiedNotice && (
+                <span className="rounded-md bg-emerald-50 px-2 py-1 text-[11px] font-medium text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300">
+                  Copied
+                </span>
+              )}
+              {activeAesKey && messages.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setSelectionMode(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-bg-canvas px-2.5 py-1.5 text-xs font-medium text-text-secondary hover:bg-bg-subtle hover:text-text-primary cursor-pointer"
+                >
+                  <CheckSquare className="h-3.5 w-3.5" />
+                  Select
+                </button>
+              )}
+            </div>
+          </header>
+        )}
 
         {/* Owner Approval Banner for Group Chat */}
         {pendingGroupApprovals.length > 0 && (
@@ -825,53 +1026,202 @@ export function ChatPage() {
             messages.map((msg) => {
               const isOwn = msg.sender_id === user?.id;
               const senderName = memberMap.get(msg.sender_id) || 'Teammate';
+              const isSelected = selectedMsgIds.includes(msg.id);
+              const isMenuOpen = openMenuMsgId === msg.id;
 
               return (
                 <div
                   key={msg.id}
-                  className={`flex flex-col ${isOwn ? 'items-end' : 'items-start'}`}
+                  onClick={() => {
+                    if (selectionMode) toggleSelectMsg(msg.id);
+                  }}
+                  className={`group/msg flex items-start gap-2 ${
+                    selectionMode ? 'cursor-pointer rounded-xl p-1 -mx-1 hover:bg-bg-canvas/60' : ''
+                  } ${isSelected ? 'bg-accent-soft/30' : ''}`}
                 >
-                  {!isOwn && target.kind === 'group' && (
-                    <span className="mb-1 px-1 text-[11px] font-medium text-text-muted">
-                      {senderName}
+                  {selectionMode && (
+                    <span
+                      className={`mt-2 flex h-5 w-5 shrink-0 items-center justify-center rounded-md border ${
+                        isSelected
+                          ? 'border-accent-primary bg-accent-primary text-white'
+                          : 'border-border-strong bg-bg-surface'
+                      }`}
+                    >
+                      {isSelected && <Check className="h-3.5 w-3.5" />}
                     </span>
                   )}
 
-                  <div
-                    className={`max-w-[82%] rounded-2xl px-3.5 py-2.5 text-sm sm:max-w-[70%] ${
-                      isOwn
-                        ? 'bg-accent-primary text-white rounded-br-sm'
-                        : 'bg-bg-canvas text-text-primary border border-border-subtle rounded-bl-sm'
-                    }`}
-                  >
-                    {msg.decryptionFailed ? (
-                      <p className="text-xs italic opacity-75">{msg.text}</p>
-                    ) : msg.message_type === 'text' ? (
-                      <p className="whitespace-pre-wrap break-words">{msg.text}</p>
-                    ) : msg.attachment_path && activeAesKey ? (
-                      <EncryptedAttachment
-                        aesKey={activeAesKey}
-                        messageType={msg.message_type}
-                        attachmentPath={msg.attachment_path}
-                        iv={msg.attachment_iv}
-                        meta={msg.attachment_meta}
-                        isOwnMessage={isOwn}
-                      />
-                    ) : null}
-                  </div>
+                  <div className={`flex flex-1 flex-col ${isOwn ? 'items-end' : 'items-start'}`}>
+                    {!isOwn && target.kind === 'group' && (
+                      <span className="mb-1 px-1 text-[11px] font-medium text-text-muted">
+                        {senderName}
+                      </span>
+                    )}
 
-                  <span className="mt-1 px-1 text-[10px] text-text-muted">
-                    {new Date(msg.created_at).toLocaleTimeString([], {
-                      hour: '2-digit',
-                      minute: '2-digit',
-                    })}
-                  </span>
+                    <div
+                      className={`relative flex max-w-[85%] items-start gap-1 sm:max-w-[72%] ${
+                        isOwn ? 'flex-row-reverse' : 'flex-row'
+                      }`}
+                    >
+                      <div
+                        className={`rounded-2xl px-3.5 py-2.5 text-sm space-y-1.5 ${
+                          isOwn
+                            ? 'bg-accent-primary text-white rounded-br-sm'
+                            : 'bg-bg-canvas text-text-primary border border-border-subtle rounded-bl-sm'
+                        }`}
+                      >
+                        {msg.forwarded && (
+                          <p className="flex items-center gap-1 text-[10px] italic opacity-75">
+                            <Forward className="h-3 w-3" />
+                            Forwarded
+                          </p>
+                        )}
+
+                        {msg.replyTo && (
+                          <div
+                            className={`rounded-lg border-l-2 px-2.5 py-1.5 text-xs ${
+                              isOwn
+                                ? 'border-white/60 bg-black/15 text-white/90'
+                                : 'border-accent-primary bg-bg-surface text-text-secondary'
+                            }`}
+                          >
+                            <p className="font-semibold text-[11px]">{msg.replyTo.senderName}</p>
+                            <p className="line-clamp-2 opacity-85">{msg.replyTo.preview}</p>
+                          </div>
+                        )}
+
+                        {msg.decryptionFailed ? (
+                          <p className="text-xs italic opacity-75">{msg.text}</p>
+                        ) : msg.message_type === 'text' ? (
+                          <p className="whitespace-pre-wrap break-words">{msg.text}</p>
+                        ) : msg.attachment_path && activeAesKey ? (
+                          <EncryptedAttachment
+                            aesKey={activeAesKey}
+                            messageType={msg.message_type}
+                            attachmentPath={msg.attachment_path}
+                            iv={msg.attachment_iv}
+                            meta={msg.attachment_meta}
+                            isOwnMessage={isOwn}
+                          />
+                        ) : null}
+                      </div>
+
+                      {!selectionMode && (
+                        <div className="relative shrink-0">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setOpenMenuMsgId((prev) => (prev === msg.id ? null : msg.id));
+                            }}
+                            aria-label="Message actions"
+                            className="rounded-lg p-1 text-text-muted opacity-70 hover:bg-bg-subtle hover:text-text-primary md:opacity-0 md:group-hover/msg:opacity-100 focus:opacity-100 cursor-pointer"
+                          >
+                            <MoreVertical className="h-4 w-4" />
+                          </button>
+
+                          {isMenuOpen && (
+                            <div
+                              onClick={(e) => e.stopPropagation()}
+                              className={`absolute top-full z-30 mt-1 w-36 rounded-xl border border-border-subtle bg-bg-surface p-1 shadow-lg space-y-0.5 ${
+                                isOwn ? 'right-0' : 'left-0'
+                              }`}
+                            >
+                              {!msg.decryptionFailed && (
+                                <button
+                                  type="button"
+                                  onClick={() => startReplyTo(msg)}
+                                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-text-primary hover:bg-bg-subtle cursor-pointer"
+                                >
+                                  <Reply className="h-3.5 w-3.5" />
+                                  Reply
+                                </button>
+                              )}
+                              {msg.message_type === 'text' && !msg.decryptionFailed && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopyMessages([msg])}
+                                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-text-primary hover:bg-bg-subtle cursor-pointer"
+                                >
+                                  <Copy className="h-3.5 w-3.5" />
+                                  Copy
+                                </button>
+                              )}
+                              {!msg.decryptionFailed && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setOpenMenuMsgId(null);
+                                    setForwardTargets([msg]);
+                                  }}
+                                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-text-primary hover:bg-bg-subtle cursor-pointer"
+                                >
+                                  <Forward className="h-3.5 w-3.5" />
+                                  Forward
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setOpenMenuMsgId(null);
+                                  setSelectionMode(true);
+                                  setSelectedMsgIds([msg.id]);
+                                }}
+                                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-text-primary hover:bg-bg-subtle cursor-pointer"
+                              >
+                                <CheckSquare className="h-3.5 w-3.5" />
+                                Select
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setOpenMenuMsgId(null);
+                                  setDeleteTargets([msg]);
+                                }}
+                                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40 cursor-pointer"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                                Delete
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    <span className="mt-1 px-1 text-[10px] text-text-muted">
+                      {new Date(msg.created_at).toLocaleTimeString([], {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}
+                    </span>
+                  </div>
                 </div>
               );
             })
           )}
           <div ref={messagesEndRef} />
         </div>
+
+        {/* Reply Quote Bar */}
+        {replyingTo && (
+          <div className="flex items-center justify-between gap-3 border-t border-border-subtle bg-bg-canvas px-4 py-2 text-xs">
+            <div className="min-w-0 border-l-2 border-accent-primary pl-2.5">
+              <p className="font-semibold text-accent-primary">
+                Replying to {replyingTo.senderName}
+              </p>
+              <p className="truncate text-text-muted">{replyingTo.preview}</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setReplyingTo(null)}
+              aria-label="Cancel reply"
+              className="rounded p-1 text-text-muted hover:bg-bg-subtle cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
 
         {/* Message Composer */}
         <form
@@ -977,6 +1327,34 @@ export function ChatPage() {
           </button>
         </form>
       </section>
+
+      {deleteTargets && (
+        <DeleteMessageModal
+          count={deleteTargets.length}
+          canDeleteForEveryone={deleteTargets.every(
+            (m) => m.sender_id === user?.id || activeRole === 'owner'
+          )}
+          deleting={deletingMsgs}
+          onCancel={() => setDeleteTargets(null)}
+          onDeleteForMe={handleConfirmDeleteForMe}
+          onDeleteForEveryone={handleConfirmDeleteForEveryone}
+        />
+      )}
+
+      {forwardTargets && deviceKey && user?.id && (
+        <ForwardMessageModal
+          workspaceId={activeWorkspace.id}
+          workspaceName={activeWorkspace.name}
+          threads={threads}
+          otherMembers={otherMembers}
+          userChatKeys={userChatKeys}
+          myUserId={user.id}
+          myDeviceKey={deviceKey}
+          selectedCount={forwardTargets.length}
+          onCancel={() => setForwardTargets(null)}
+          onForward={handleForwardExecute}
+        />
+      )}
     </div>
   );
 }
